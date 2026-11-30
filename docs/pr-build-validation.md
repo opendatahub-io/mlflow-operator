@@ -38,7 +38,7 @@ simulator maps that to Docker's `linux/amd64`.
 | `Build and Validate MLflow Tests Image` | Builds the exact Tekton tests target, checks the entrypoint syntax, assets, tools, baked `MLFLOW_TEST_SUPPORTED_VERSION`, and the locked MLflow version. |
 | `Verify Konflux Image Provenance` | Resolves each commit-addressed `odh-pr-<sha>` tag, fetches its registry attestation, and proves the attested source SHA, repository, PR, branch and build inputs match the checked-out PR head. |
 | `Operator Integration (Kind)` | Deploys the PR-built operator, enables the module controller, applies `MLflowOperator` and the repo MLflow sample, and asserts readiness plus both ServiceMonitors. |
-| `Build Validation Summary` | Fails if skip evaluation failed, if any validation job did not run, or if a skipped job did not skip cleanly. This is the candidate required check, but only after the OpenShift evidence run below. |
+| `Build Validation Summary` | Fails if skip evaluation failed, if any required PR validation job did not run, or if a skipped job did not skip cleanly. Manual runs expect PR-only provenance to skip. This is the candidate required check, but only after the OpenShift evidence run below. |
 
 Every checkout uses the pull-request head SHA, not GitHub's synthetic merge ref.
 The workflow has pinned action SHAs, `persist-credentials: false` on every
@@ -111,13 +111,16 @@ gap:
 
 1. Resolves the immutable `odh-pr-<pull-request-head-sha>` tag for both the
    operator and tests repositories. The mutable `odh-pr` tag is never used.
-2. Reads the `.att` OCI manifest and its DSSE/SLSA statement from the registry.
+2. When a trusted public key is configured, runs Cosign and validates the DSSE
+   payload returned from Cosign's verified output. Without a key, reads the
+   `.att` OCI manifest and treats its claims as unauthenticated registry data.
 3. Requires the resolved image digest to be an attestation subject and checks
    the attested commit SHA, source repository, PR number, target branch,
    `git-url`, `revision`, `output-image`, Dockerfile, context, hermetic mode,
    platforms and commit-addressed tag.
-4. Writes `konflux-provenance.json` with both image references and digests and
-   uploads it as a 30-day artifact. The summary job fails if this job fails.
+4. Writes `konflux-provenance.json` with both image references, digests,
+   `provenanceClaimsVerified`, and `verificationSource`, then uploads it as a
+   30-day artifact. The summary job fails if this job fails.
 
 This catches a PipelineRun that builds `main` while the simulator validates a
 PR, including a change to only one of the two PipelineRuns. A missing or wrong
@@ -127,11 +130,13 @@ The registry also carries a Konflux signature. The verifier can validate it
 with `--cosign-public-key`; export the key from the Konflux cluster
 (`openshift-pipelines/public-key`, key `cosign.pub`) and supply it as the
 repository variable `KONFLUX_COSIGN_PUBLIC_KEY`. Without a key the JSON records
-`signatureCryptographicallyVerified: false` so the limitation is explicit
-rather than reported as a valid signature. Key verification ignores the public
-Rekor log because Konflux's private signing infrastructure does not publish
-every attestation there; `transparencyLogVerified` remains `false` and the
-trusted key is the authenticity anchor.
+`signatureCryptographicallyVerified: false`, `provenanceClaimsVerified: false`,
+and `verificationSource: registry-attestation-unverified` so the limitation is
+explicit rather than reported as authenticated evidence. With a key, the claims
+come from the same DSSE envelope that Cosign verified. Key verification ignores
+the public Rekor log because Konflux's private signing infrastructure does not
+publish every attestation there; `transparencyLogVerified` remains `false` and
+the trusted key is the authenticity anchor.
 
 ## OpenShift Evidence
 
@@ -142,12 +147,17 @@ candidate correctly. Use the separate
 `.github/workflows/openshift-validation.yml` workflow before making
 `Build Validation Summary` a required module check.
 
-The workflow is manually dispatched against the protected
-`openshift-validation` environment and requires:
+The job only runs from the repository default branch, and the protected
+`openshift-validation` environment must also enforce a default-branch deployment
+policy and a required reviewer. Configure those environment protections before
+the first run; the YAML guard alone cannot protect a `workflow_dispatch` branch
+whose workflow file has been changed.
 
-- the exact 40-character candidate source SHA and its repository;
+The workflow requires:
+
+- the exact 40-character candidate source SHA and a GitHub HTTPS repository URL;
 - the candidate operator, Konflux tests image and intended MLflow image, each
-  pinned by `@sha256` digest;
+  pinned by `@sha256` digest in its fixed `quay.io/opendatahub` repository;
 - the exact `oc whoami --show-server` value for a disposable cluster; and
 - optionally a StorageClass for the MLflow PVC.
 
@@ -324,7 +334,8 @@ Konflux images:
 That replay used the real registry `.att` manifests and their SLSA statements;
 it did not use the synthetic unit-test payload. No public key was available in
 the local environment, so the JSON correctly records
-`signatureCryptographicallyVerified: false` for that local replay.
+`signatureCryptographicallyVerified: false` and
+`provenanceClaimsVerified: false` for that local replay.
 
 The exact amd64 Kind job has not been run locally; it is the GitHub Actions job
 defined by this workflow.

@@ -79,10 +79,33 @@ def statement() -> dict:
     }
 
 
+def envelope(document: dict | None = None) -> dict:
+    payload = base64.b64encode(
+        json.dumps(document or statement()).encode()
+    ).decode()
+    return {
+        "payloadType": "application/vnd.in-toto+json",
+        "payload": payload,
+        "signatures": [{"keyid": "key", "sig": "c2ln"}],
+    }
+
+
 class StatementTest(unittest.TestCase):
     def _validate(self, document: dict) -> dict:
         return MODULE.validate_statement(
             document,
+            TARGET,
+            IMAGE_DIGEST,
+            SOURCE_SHA,
+            SOURCE_REPOSITORY,
+            REPOSITORY,
+            "main",
+            290,
+        )
+
+    def _select(self, envelopes: list[dict]) -> tuple[dict, dict]:
+        return MODULE.select_verified_envelope(
+            envelopes,
             TARGET,
             IMAGE_DIGEST,
             SOURCE_SHA,
@@ -170,14 +193,9 @@ class StatementTest(unittest.TestCase):
         self.assertEqual(calls, 1)
 
     def test_decoded_dsse_statement(self):
-        payload = base64.b64encode(json.dumps(statement()).encode()).decode()
-        envelope = {
-            "payloadType": "application/vnd.in-toto+json",
-            "payload": payload,
-            "signatures": [{"keyid": "key", "sig": "c2ln"}],
-        }
-
-        self.assertEqual(MODULE.decode_statement(envelope)["subject"], statement()["subject"])
+        self.assertEqual(
+            MODULE.decode_statement(envelope())["subject"], statement()["subject"]
+        )
 
     def test_unsigned_envelope_is_rejected(self):
         envelope = {
@@ -191,17 +209,94 @@ class StatementTest(unittest.TestCase):
 
     def test_cosign_uses_the_trusted_key_for_private_konflux_attestations(self):
         with mock.patch.object(MODULE, "run_command") as run:
-            MODULE.verify_with_cosign(
+            run.return_value = (json.dumps(envelope()) + "\n").encode()
+            envelopes = MODULE.verify_with_cosign(
                 f"{IMAGE_REPOSITORY}@{IMAGE_DIGEST}",
                 "/tmp/cosign.pub",
                 "/tmp/cosign",
             )
 
         arguments = run.call_args.args[0]
+        self.assertEqual(envelopes, [envelope()])
         self.assertIn("--key", arguments)
+        self.assertIn("--output=text", arguments)
         self.assertIn("--insecure-ignore-tlog=true", arguments)
         self.assertIn("--new-bundle-format=false", arguments)
         self.assertNotIn("--platform", arguments)
+
+    def test_cosign_output_can_contain_multiple_envelopes(self):
+        second = envelope()
+        second["signatures"] = [{"keyid": "second", "sig": "c2ln"}]
+        raw = (json.dumps(envelope()) + "\n" + json.dumps(second) + "\n").encode()
+
+        self.assertEqual(MODULE.decode_verified_envelopes(raw), [envelope(), second])
+
+    def test_verified_cosign_envelope_supplies_provenance_claims(self):
+        selected, result = self._select([envelope()])
+
+        self.assertEqual(selected, envelope())
+        self.assertEqual(result["sourceRevision"], SOURCE_SHA)
+
+    def test_verified_cosign_envelope_must_match_the_expected_source(self):
+        changed = statement()
+        changed["predicate"]["invocation"]["parameters"]["revision"] = "main"
+
+        with self.assertRaises(MODULE.ProvenanceError):
+            self._select([envelope(changed)])
+
+    @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
+    @mock.patch.object(MODULE, "fetch_attestation")
+    @mock.patch.object(
+        MODULE, "verify_with_cosign", return_value=[envelope()]
+    )
+    def test_verify_role_uses_the_cosign_verified_payload(
+        self, verify_with_cosign, fetch_attestation, resolve_tag_digest
+    ):
+        result = MODULE.verify_role(
+            "operator",
+            TARGET,
+            SOURCE_SHA,
+            SOURCE_REPOSITORY,
+            REPOSITORY,
+            "main",
+            290,
+            "/tmp/skopeo",
+            "/tmp/cosign",
+            "/tmp/cosign.pub",
+        )
+
+        verify_with_cosign.assert_called_once()
+        fetch_attestation.assert_not_called()
+        resolve_tag_digest.assert_called_once()
+        self.assertTrue(result["signatureCryptographicallyVerified"])
+        self.assertTrue(result["provenanceClaimsVerified"])
+        self.assertEqual(result["verificationSource"], "cosign-verified-payload")
+
+    @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
+    @mock.patch.object(MODULE, "fetch_attestation", return_value=envelope())
+    def test_verify_role_marks_registry_only_claims_unverified(
+        self, fetch_attestation, resolve_tag_digest
+    ):
+        result = MODULE.verify_role(
+            "operator",
+            TARGET,
+            SOURCE_SHA,
+            SOURCE_REPOSITORY,
+            REPOSITORY,
+            "main",
+            290,
+            "/tmp/skopeo",
+            None,
+            None,
+        )
+
+        fetch_attestation.assert_called_once()
+        resolve_tag_digest.assert_called_once()
+        self.assertFalse(result["signatureCryptographicallyVerified"])
+        self.assertFalse(result["provenanceClaimsVerified"])
+        self.assertEqual(
+            result["verificationSource"], "registry-attestation-unverified"
+        )
 
 
 if __name__ == "__main__":

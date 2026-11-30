@@ -5,8 +5,10 @@ from __future__ import annotations
 from contextlib import redirect_stderr
 import importlib.util
 import io
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -153,11 +155,70 @@ class WorkflowSourceContractTest(unittest.TestCase):
 
         self.assertEqual(set(triggers), {"workflow_dispatch"})
         evidence_job = workflow["jobs"]["evidence"]
+        self.assertEqual(
+            evidence_job["if"],
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+        )
         self.assertEqual(evidence_job["environment"], "openshift-validation")
         self.assertEqual(evidence_job["permissions"], {"contents": "read"})
+        steps = {step["name"]: step for step in evidence_job["steps"]}
+        self.assertIn("Validate fixed inputs", steps)
+        self.assertIn(
+            "quay\\.io/opendatahub/mlflow-operator",
+            steps["Validate fixed inputs"]["run"],
+        )
+
+    def test_openshift_inputs_reject_non_github_sources_and_untrusted_images(self):
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github/workflows/openshift-validation.yml").read_text()
+        )
+        steps = {step["name"]: step for step in workflow["jobs"]["evidence"]["steps"]}
+        script = steps["Validate fixed inputs"]["run"]
+        digest = "sha256:" + "a" * 64
+        valid = {
+            "SOURCE_SHA": "b" * 40,
+            "SOURCE_REPOSITORY": "https://github.com/opendatahub-io/mlflow-operator.git",
+            "OPERATOR_IMAGE": f"quay.io/opendatahub/mlflow-operator@{digest}",
+            "TESTS_IMAGE": f"quay.io/opendatahub/mlflow-tests@{digest}",
+            "MLFLOW_IMAGE": f"quay.io/opendatahub/mlflow@{digest}",
+        }
+
+        def validate(**updates: str) -> subprocess.CompletedProcess:
+            environment = os.environ.copy()
+            environment.update(valid | updates)
+            return subprocess.run(
+                ["bash", "-c", script],
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        self.assertEqual(validate().returncode, 0)
+        for updates in (
+            {"SOURCE_REPOSITORY": "file:///tmp/repo"},
+            {"OPERATOR_IMAGE": f"quay.io/untrusted/mlflow-operator@{digest}"},
+            {"TESTS_IMAGE": "quay.io/opendatahub/mlflow-tests:latest"},
+            {"MLFLOW_IMAGE": f"example.com/mlflow@{digest}"},
+        ):
+            with self.subTest(updates=updates):
+                self.assertNotEqual(validate(**updates).returncode, 0)
 
     def test_summary_cannot_pass_without_provenance(self):
         self.assertIn("konflux-provenance", self.workflow["jobs"]["summary"]["needs"])
+
+    def test_manual_dispatch_does_not_require_pr_only_provenance(self):
+        provenance = self.workflow["jobs"]["konflux-provenance"]
+        self.assertIn("github.event_name == 'pull_request'", provenance["if"])
+
+        summary = self.workflow["jobs"]["summary"]
+        check_results = next(
+            step for step in summary["steps"] if step["name"] == "Check results"
+        )
+        self.assertEqual(
+            check_results["env"]["EVENT_NAME"], "${{ github.event_name }}"
+        )
+        self.assertIn('"$PROVENANCE" != "skipped"', check_results["run"])
 
 
 if __name__ == "__main__":

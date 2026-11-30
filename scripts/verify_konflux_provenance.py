@@ -177,6 +177,46 @@ def decode_statement(envelope: dict[str, Any]) -> dict[str, Any]:
     return statement
 
 
+def parse_json_documents(raw_output: bytes, label: str) -> list[Any]:
+    try:
+        text = raw_output.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        fail(f"{label} emitted non-UTF-8 output: {exc}")
+
+    decoder = json.JSONDecoder()
+    documents: list[Any] = []
+    position = 0
+    while True:
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if position >= len(text):
+            break
+        try:
+            document, position = decoder.raw_decode(text, position)
+        except json.JSONDecodeError as exc:
+            fail(f"{label} emitted invalid JSON at offset {position}: {exc}")
+        documents.append(document)
+    if not documents:
+        fail(f"{label} emitted no JSON documents")
+    return documents
+
+
+def decode_verified_envelopes(raw_output: bytes) -> list[dict[str, Any]]:
+    envelopes: list[dict[str, Any]] = []
+    for document in parse_json_documents(raw_output, "cosign"):
+        if isinstance(document, dict):
+            envelopes.append(document)
+        elif isinstance(document, list) and all(
+            isinstance(item, dict) for item in document
+        ):
+            envelopes.extend(document)
+        else:
+            fail("cosign emitted an unexpected verified-attestation document")
+    if not envelopes:
+        fail("cosign emitted no verified attestation envelopes")
+    return envelopes
+
+
 def require_mapping(value: Any, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         fail(f"attestation {label} is not an object")
@@ -326,17 +366,52 @@ def validate_statement(
     }
 
 
+def select_verified_envelope(
+    envelopes: list[dict[str, Any]],
+    target: dict[str, Any],
+    image_digest: str,
+    source_sha: str,
+    source_repository: str,
+    repository: str,
+    base_ref: str,
+    pull_request: int | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    failures: list[str] = []
+    for envelope in envelopes:
+        try:
+            statement = decode_statement(envelope)
+            verified = validate_statement(
+                statement,
+                target,
+                image_digest,
+                source_sha,
+                source_repository,
+                repository,
+                base_ref,
+                pull_request,
+            )
+        except ProvenanceError as exc:
+            failures.append(str(exc))
+            continue
+        return envelope, verified
+    fail(
+        "no cosign-verified attestation matched the expected build: "
+        + "; ".join(failures)
+    )
+
+
 def verify_with_cosign(
     image_reference: str,
     public_key: str,
     cosign: str,
-) -> None:
-    run_command(
+) -> list[dict[str, Any]]:
+    output = run_command(
         [
             cosign,
             "verify-attestation",
             "--key",
             public_key,
+            "--output=text",
             "--type",
             "slsaprovenance",
             # Konflux's private signing infrastructure does not publish every
@@ -348,6 +423,7 @@ def verify_with_cosign(
             image_reference,
         ]
     )
+    return decode_verified_envelopes(output)
 
 
 def verify_role(
@@ -366,28 +442,36 @@ def verify_role(
     image_reference = f"{target['imageRepository']}:{tag}"
     digest = resolve_tag_digest(image_reference, skopeo)
     image_by_digest = f"{target['imageRepository']}@{digest}"
-    envelope = fetch_attestation(str(target["imageRepository"]), digest, skopeo)
-    statement = decode_statement(envelope)
-    verified = validate_statement(
-        statement,
-        target,
-        digest,
-        source_sha,
-        source_repository,
-        repository,
-        base_ref,
-        pull_request,
-    )
-    signature_verified = False
-    if cosign_public_key:
+    signature_verified = bool(cosign_public_key)
+    if signature_verified:
         if not cosign:
             fail("--cosign-public-key requires a cosign executable")
-        verify_with_cosign(
-            image_by_digest,
-            cosign_public_key,
-            cosign,
+        envelopes = verify_with_cosign(
+            image_by_digest, cosign_public_key, cosign
         )
-        signature_verified = True
+        envelope, verified = select_verified_envelope(
+            envelopes,
+            target,
+            digest,
+            source_sha,
+            source_repository,
+            repository,
+            base_ref,
+            pull_request,
+        )
+    else:
+        envelope = fetch_attestation(str(target["imageRepository"]), digest, skopeo)
+        statement = decode_statement(envelope)
+        verified = validate_statement(
+            statement,
+            target,
+            digest,
+            source_sha,
+            source_repository,
+            repository,
+            base_ref,
+            pull_request,
+        )
 
     result = {
         "role": role,
@@ -401,6 +485,12 @@ def verify_role(
             if isinstance(item, dict)
         ],
         "signatureCryptographicallyVerified": signature_verified,
+        "provenanceClaimsVerified": signature_verified,
+        "verificationSource": (
+            "cosign-verified-payload"
+            if signature_verified
+            else "registry-attestation-unverified"
+        ),
         "transparencyLogVerified": False,
         **verified,
     }
@@ -410,8 +500,8 @@ def verify_role(
     )
     if not signature_verified:
         print(
-            "   ℹ️ Attestation signature metadata was checked, but no public key "
-            "was supplied for cryptographic verification",
+            "   ℹ️ Provenance claims came from the registry response, but no public "
+            "key was supplied to authenticate that payload",
             file=sys.stderr,
         )
     return result

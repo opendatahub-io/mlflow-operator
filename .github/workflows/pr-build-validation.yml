@@ -171,7 +171,7 @@ jobs:
     needs:
       - check-skip
       - resolve-targets
-    if: needs.check-skip.result == 'success' && needs.check-skip.outputs.should-skip != 'true'
+    if: github.event_name == 'pull_request' && needs.check-skip.result == 'success' && needs.check-skip.outputs.should-skip != 'true'
     env:
       SOURCE_REPOSITORY: ${{ github.event.pull_request.head.repo.clone_url || format('https://github.com/{0}', github.repository) }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -556,6 +556,7 @@ jobs:
           PROVENANCE: ${{ needs.konflux-provenance.result }}
           PROVENANCE_OPERATOR_IMAGE: ${{ needs.konflux-provenance.outputs.operator-image }}
           PROVENANCE_TESTS_IMAGE: ${{ needs.konflux-provenance.outputs.tests-image }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           echo "## Konflux Build Simulation Results"
@@ -601,11 +602,23 @@ jobs:
           echo ""
 
           failed=false
-          for result in "$RESOLVE" "$STATIC" "$HERMETIC" "$OPERATOR_IMAGE" "$TESTS_IMAGE" "$OPERATOR_KIND" "$PROVENANCE"; do
+          for result in "$RESOLVE" "$STATIC" "$HERMETIC" "$OPERATOR_IMAGE" "$TESTS_IMAGE" "$OPERATOR_KIND"; do
             if [ "$result" != "success" ]; then
               failed=true
             fi
           done
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$PROVENANCE" != "success" ]; then
+              failed=true
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$PROVENANCE" != "skipped" ]; then
+              failed=true
+            fi
+          else
+            echo "❌ Unexpected event '${EVENT_NAME}'; refusing to report success."
+            failed=true
+          fi
           if [ "$failed" = "true" ]; then
             echo "❌ At least one validation job did not run to success. Check the job logs above."
             exit 1
