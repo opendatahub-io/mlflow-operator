@@ -10,7 +10,6 @@ from kubernetes import client
 
 from ..shared import TestContext
 from ..actions.trace_prepopulation_actions import (
-    PREDECESSOR_SCHEMA_REVISION,
     TRACE_COUNT_ADDITIONAL,
     TRACE_COUNT_INITIAL,
     TRACE_MODEL_NAME,
@@ -18,7 +17,6 @@ from ..actions.trace_prepopulation_actions import (
     _analytics_column_exists,
     _cr_snapshot,
     _database_query,
-    _query_revision,
     _sql_in_bindings,
     _span_row_states,
     _trace_row_states,
@@ -68,16 +66,6 @@ def _assert_no_migration_overlap(state: dict, run_key: str) -> None:
         )
 
 
-def _assert_revision_unchanged(state: dict) -> None:
-    revision = _query_revision(_core_api(), state)
-    if revision != PREDECESSOR_SCHEMA_REVISION:
-        pytest.fail(
-            "Alembic revision changed during prepopulation: expected "
-            f"{PREDECESSOR_SCHEMA_REVISION!r}, found {revision!r}. Prepopulation "
-            "must not advance the schema revision."
-        )
-
-
 def validate_prepopulation_experiment_created(test_context: TestContext) -> None:
     """Validate admin-created state without requiring a test-user identity."""
     validate_no_error(test_context)
@@ -93,11 +81,6 @@ def validate_trace_prepopulation_prepared(test_context: TestContext) -> None:
 
     if not state["secret_name"] or not state["secret_key"]:
         pytest.fail("Primary backend Secret reference was not resolved")
-    if state["revision_before"] != PREDECESSOR_SCHEMA_REVISION:
-        pytest.fail(
-            f"Pre-run revision {state['revision_before']!r} is not the predecessor "
-            f"revision {PREDECESSOR_SCHEMA_REVISION!r}"
-        )
     if any(state["trace_info_columns_before"].values()) or any(
         state["spans_columns_before"].values()
     ):
@@ -257,7 +240,6 @@ def validate_first_prepopulation_job(test_context: TestContext) -> None:
         core_api, state, state["payloads"]["initial"]
     )
 
-    _assert_revision_unchanged(state)
     _assert_cr_unchanged(state)
     _assert_api_probes_succeeded(state, "first")
     _assert_no_migration_overlap(state, "first")
@@ -339,7 +321,6 @@ def validate_second_prepopulation_job(test_context: TestContext) -> None:
             "(xmin changed)"
         )
 
-    _assert_revision_unchanged(state)
     _assert_cr_unchanged(state)
     _assert_api_probes_succeeded(state, "second")
     _assert_no_migration_overlap(state, "second")

@@ -57,16 +57,11 @@ spec:
             sizeLimit: 256Mi
       containers:
         - name: mlflow-prepopulate-trace-analytics
-          # Use an MLflow image that contains the prepopulation command
-          # (the MLflow line currently deployed by the operator). Pin by digest
-          # for reproducibility; see mlflow_v1_mlflow_digest.yaml for how to
-          # resolve digests. The Job image may be newer than the live server
-          # image: the Job only runs the database command, while the live
-          # server must stay untouched at the predecessor schema.
-          # This default is the OpenDataHub channel image; no release
-          # mechanism rewrites it per channel. On OpenShift AI, read the
-          # digest-pinned registry.redhat.io/rhoai/odh-mlflow-rhel9 image
-          # from the live Deployment instead (runbook prerequisite 2).
+          # The default is the OpenDataHub channel image. On OpenShift AI,
+          # replace it with the MLflow image digest from the exact next
+          # supported target bundle, and use the Job only for a validated
+          # hop. Do not use the live source Deployment's image (runbook
+          # prerequisite 2).
           image: quay.io/opendatahub/mlflow:odh-stable
           imagePullPolicy: IfNotPresent
           # The `mlflow` CLI reads the database URL from MLFLOW_TRACKING_URI,
