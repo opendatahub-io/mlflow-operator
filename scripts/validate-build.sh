@@ -293,6 +293,9 @@ run_operator_integration() (
   local params_env="$ROOT/.github/test-infra/overlays/kind/params.env"
   local lock_dir="$ROOT/.git/konflux-build-simulator-params.lock"
   local lock_owned=false backup_dir=""
+  local tls_crt="$ROOT/.github/test-infra/overlays/kind/tls.crt"
+  local tls_key="$ROOT/.github/test-infra/overlays/kind/tls.key"
+  local tls_snapshot_ready=false tls_crt_preexisting=false tls_key_preexisting=false
 
   # shellcheck disable=SC2329  # invoked from the EXIT trap
   dump_diagnostics() {
@@ -363,7 +366,18 @@ run_operator_integration() (
     if [ -n "$private_kubeconfig" ]; then
       rm -f "$private_kubeconfig"
     fi
-    rm -f "$ROOT/.github/test-infra/overlays/kind/tls.crt" "$ROOT/.github/test-infra/overlays/kind/tls.key"
+    if [ "$tls_snapshot_ready" = true ]; then
+      if [ "$tls_crt_preexisting" = true ]; then
+        cp "$backup_dir/tls.crt" "$tls_crt" 2>/dev/null || true
+      else
+        rm -f "$tls_crt"
+      fi
+      if [ "$tls_key_preexisting" = true ]; then
+        cp "$backup_dir/tls.key" "$tls_key" 2>/dev/null || true
+      else
+        rm -f "$tls_key"
+      fi
+    fi
     rm -rf "$backup_dir"
     release_params_lock
     if [ "$status" -ne 0 ]; then
@@ -376,6 +390,15 @@ run_operator_integration() (
   acquire_params_lock
   backup_dir="$(mktemp -d)"
   cp "$params_env" "$backup_dir/params.env"
+  if [ -e "$tls_crt" ]; then
+    cp "$tls_crt" "$backup_dir/tls.crt"
+    tls_crt_preexisting=true
+  fi
+  if [ -e "$tls_key" ]; then
+    cp "$tls_key" "$backup_dir/tls.key"
+    tls_key_preexisting=true
+  fi
+  tls_snapshot_ready=true
 
   require_command kubectl
   require_command python3
@@ -468,6 +491,8 @@ EOF
     ENABLE_MLFLOW_OPERATOR_MODULE_CONTROLLER=true \
     APPLICATIONS_NAMESPACE="$namespace"
   k -n "$namespace" rollout status "deployment/$controller_deployment" --timeout=300s
+  value="$(k -n "$namespace" get "deployment/$controller_deployment" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MLFLOW_IMAGE")].value}' 2>/dev/null || true)"
+  assert_nonempty_eq "operator configured MLflow image" "$mlflow_image" "$value"
 
   operator_pod="$(k -n "$namespace" get pods -l control-plane=controller-manager --sort-by=.metadata.creationTimestamp -o custom-columns=NAME:.metadata.name --no-headers | awk 'NF {name=$1} END {print name}')"
   [ -n "$operator_pod" ] || die "no controller-manager pod found after enabling the module controller"
@@ -519,30 +544,31 @@ EOF
   k -n "$namespace" get secret mlflow-tls >/dev/null 2>&1 || die "deploy.py did not create the mlflow-tls secret"
 
   # The sample hardcodes the mutable odh-stable tag and a 512Mi limit that is
-  # below MLflow's startup working set in Kind (OOMKilled). Patch the CR, not
-  # the generated Deployment, so reconciliation keeps the digest-pinned operand
-  # image and the repo e2e suite's proven 1Gi/3Gi ceiling.
-  patch="$(python3 - "$mlflow_image" <<'PY'
+  # below MLflow's startup working set in Kind (OOMKilled). Remove the image
+  # override so reconciliation exercises the operator's configured digest, and
+  # apply the repo e2e suite's proven 1Gi/3Gi resource envelope.
+  patch="$(python3 - <<'PY'
 import json
-import sys
 
 print(
     json.dumps(
-        {
-            "spec": {
-                "image": {"image": sys.argv[1]},
-                "resources": {
+        [
+            {"op": "remove", "path": "/spec/image"},
+            {
+                "op": "replace",
+                "path": "/spec/resources",
+                "value": {
                     "requests": {"cpu": "500m", "memory": "1Gi"},
                     "limits": {"cpu": "2", "memory": "3Gi"},
                 },
-            }
-        }
+            },
+        ]
     )
 )
 PY
 )"
   k patch --local -f "$ROOT/config/samples/mlflow_v1_mlflow_minimal.yaml" \
-    --type=merge -p "$patch" -o yaml | k apply -f -
+    --type=json -p "$patch" -o yaml | k apply -f -
 
   for _ in $(seq 1 120); do
     if k -n "$namespace" get deployment mlflow >/dev/null 2>&1; then
@@ -569,7 +595,9 @@ PY
   assert_nonempty_eq "MLflow Available" "True" "$(k get mlflow mlflow -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')"
   assert_nonempty_eq "MLflow MLflowOperatorReady" "True" "$(k get mlflow mlflow -o jsonpath='{.status.conditions[?(@.type=="MLflowOperatorReady")].status}')"
 
-  assert_nonempty_eq "MLflow CR image matches the configured operand image" "$mlflow_image" "$(k get mlflow mlflow -o jsonpath='{.spec.image.image}')"
+  value="$(k get mlflow mlflow -o jsonpath='{.spec.image.image}' 2>/dev/null || true)"
+  [ -z "$value" ] || die "MLflow CR must not override the operator MLflow image: '$value'"
+  ok "MLflow CR leaves the operand image to the operator configuration"
   value="$(k -n "$namespace" get deployment mlflow -o jsonpath='{.spec.template.spec.containers[0].image}')"
   assert_nonempty_eq "MLflow deployment image" "$mlflow_image" "$value"
 

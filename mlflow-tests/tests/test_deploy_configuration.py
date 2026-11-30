@@ -123,6 +123,7 @@ def test_kind_operator_deployment_applies_mlflow_url_override(tmp_path: Path) ->
     deployer = object.__new__(_DEPLOY_MODULE.MLflowDeployer)
     deployer.args = SimpleNamespace(
         namespace="opendatahub",
+        mlflow_image="localhost/mlflow:test-runtime",
         mlflow_operator_image="localhost/mlflow-operator:test",
         mlflow_url="https://localhost:8444",
     )
@@ -139,6 +140,7 @@ def test_kind_operator_deployment_applies_mlflow_url_override(tmp_path: Path) ->
 
     deployer.deploy_mlflow_operator()
 
+    assert ("MLFLOW_IMAGE", "localhost/mlflow:test-runtime") in updates
     assert ("mlflow-url", "https://localhost:8444") in updates
 
 

@@ -30,18 +30,20 @@ simulator maps that to Docker's `linux/amd64`.
 
 | Job | What it proves |
 |---|---|
-| `Check Skip Condition` | Evaluates the single skip gate once and publishes `should-skip`/`reason`. |
+| `Check Skip Condition` | Skips only when every changed path is known documentation. Unclassified paths run, and PR metadata cannot override the decision. |
 | `Resolve Konflux Targets` | Parses both PR PipelineRuns and exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
 | `Static Build Contracts` | Tekton inputs, COPY sources, image content/entrypoint contracts, Go module alignment, supported-version alignment, ServiceMonitor scheme, generator delegation and Kind prerequisites. |
 | `Hermetic Build Preflight` | Populates one isolated module cache, then builds root `cmd/main.go` and the `api` module with `GOPROXY=off`. |
 | `Build and Validate Operator Image` | Builds the exact Tekton operator target, runs `/manager --help`, checks `/charts/mlflow`, and uploads the image artifact. |
 | `Build and Validate MLflow Tests Image` | Builds the exact Tekton tests target, checks the entrypoint syntax, assets, tools, baked `MLFLOW_TEST_SUPPORTED_VERSION`, and the locked MLflow version. |
+| `Verify Konflux Image Provenance` | Resolves each commit-addressed `odh-pr-<sha>` tag, fetches its registry attestation, and proves the attested source SHA, repository, PR, branch and build inputs match the checked-out PR head. |
 | `Operator Integration (Kind)` | Deploys the PR-built operator, enables the module controller, applies `MLflowOperator` and the repo MLflow sample, and asserts readiness plus both ServiceMonitors. |
-| `Build Validation Summary` | Fails if skip evaluation failed, if any validation job did not run, or if a skipped job did not skip cleanly. This is the only check that should be required in branch protection. |
+| `Build Validation Summary` | Fails if skip evaluation failed, if any validation job did not run, or if a skipped job did not skip cleanly. This is the candidate required check, but only after the OpenShift evidence run below. |
 
-The workflow has no path filter, pinned action SHAs, `persist-credentials:
-false` on every checkout, read-only job permissions, and no PR-controlled text
-inside a shell script. It has no matrix, so `fail-fast` does not apply.
+Every checkout uses the pull-request head SHA, not GitHub's synthetic merge ref.
+The workflow has pinned action SHAs, `persist-credentials: false` on every
+checkout, read-only job permissions, and no PR-controlled text inside a shell
+script. It has no matrix, so `fail-fast` does not apply.
 
 ## Static Contracts
 
@@ -51,6 +53,9 @@ The helper checks:
 - Every PR PipelineRun has non-empty `output-image`, `dockerfile`, and
   `path-context`; the Dockerfile exists under that context and does not escape
   the repository. The resolved path is used by every later Dockerfile check.
+- Both PR PipelineRuns keep `git-url: '{{source_url}}'` and
+  `revision: '{{revision}}'`. Their source-repository, commit-SHA and target
+  branch annotations must retain the same Tekton substitutions.
 - Both PipelineRuns use the expected external pipeline and resolve to the
   pipeline's single non-hermetic `linux/x86_64` platform. A multi-arch change
   must be reflected here deliberately.
@@ -97,6 +102,78 @@ either workflow stops running on `pull_request` or stops containing the exact
 `run:` command it owns, so a future change cannot silently remove the drift
 check while this workflow still passes.
 
+## Konflux Image Provenance
+
+The static check proves the PipelineRun files ask Tekton to build
+`{{revision}}` from `{{source_url}}`. It cannot prove the images published to
+the registry were built from the same commit. The provenance job closes that
+gap:
+
+1. Resolves the immutable `odh-pr-<pull-request-head-sha>` tag for both the
+   operator and tests repositories. The mutable `odh-pr` tag is never used.
+2. Reads the `.att` OCI manifest and its DSSE/SLSA statement from the registry.
+3. Requires the resolved image digest to be an attestation subject and checks
+   the attested commit SHA, source repository, PR number, target branch,
+   `git-url`, `revision`, `output-image`, Dockerfile, context, hermetic mode,
+   platforms and commit-addressed tag.
+4. Writes `konflux-provenance.json` with both image references and digests and
+   uploads it as a 30-day artifact. The summary job fails if this job fails.
+
+This catches a PipelineRun that builds `main` while the simulator validates a
+PR, including a change to only one of the two PipelineRuns. A missing or wrong
+attestation is a hard failure; the check does not trust tag naming by itself.
+
+The registry also carries a Konflux signature. The verifier can validate it
+with `--cosign-public-key`; export the key from the Konflux cluster
+(`openshift-pipelines/public-key`, key `cosign.pub`) and supply it as the
+repository variable `KONFLUX_COSIGN_PUBLIC_KEY`. Without a key the JSON records
+`signatureCryptographicallyVerified: false` so the limitation is explicit
+rather than reported as a valid signature. Key verification ignores the public
+Rekor log because Konflux's private signing infrastructure does not publish
+every attestation there; `transparencyLogVerified` remains `false` and the
+trusted key is the authenticity anchor.
+
+## OpenShift Evidence
+
+The Kind job covers reconciliation and digest handoff, but it intentionally
+uses Kind TLS and CRD fixtures. It cannot prove that OpenShift service-ca signs
+the metrics and MLflow certificates, or that the OpenShift overlay deploys the
+candidate correctly. Use the separate
+`.github/workflows/openshift-validation.yml` workflow before making
+`Build Validation Summary` a required module check.
+
+The workflow is manually dispatched against the protected
+`openshift-validation` environment and requires:
+
+- the exact 40-character candidate source SHA and its repository;
+- the candidate operator, Konflux tests image and intended MLflow image, each
+  pinned by `@sha256` digest;
+- the exact `oc whoami --show-server` value for a disposable cluster; and
+- optionally a StorageClass for the MLflow PVC.
+
+It checks out trusted validation code from the default branch, fetches only the
+candidate `config/` tree, verifies the source tree SHA, renders the production
+OpenShift overlay with the supplied digests, deploys it, waits for both
+operators and the MLflow workload, checks both service-ca certificates against
+`openshift-service-ca.crt`, and asserts both ServiceMonitors. It records the
+source SHA, manifest tree SHA, cluster versions, every tested image digest and
+the observed Pods in `openshift-evidence.json`, then uploads it for 90 days and
+prints it in the job summary.
+
+Do not make the summary required until that run passes for the candidate
+digests and the evidence artifact is attached to the PR/review record. A green
+Kind run alone is not sufficient. Product promotion and downstream release
+validation remain separate decisions.
+
+The rollout order is therefore:
+
+1. Merge this workflow change with `Build Validation Summary` still optional.
+2. Let the PR validation publish `konflux-provenance.json` for the candidate.
+3. Dispatch `OpenShift Validation Evidence` with that source SHA and with the
+   operator/tests digests from the artifact plus the intended MLflow digest.
+4. Attach the OpenShift artifact, then enable only `Build Validation Summary`
+   as the required module check. Do not require the Kind job by itself.
+
 ## Hermetic Preflight
 
 The Docker builder is `registry.access.redhat.com/ubi9/go-toolset:1.26`. The
@@ -141,18 +218,19 @@ startup. The phase then:
 2. Enables `ENABLE_MLFLOW_OPERATOR_MODULE_CONTROLLER=true` and
    `APPLICATIONS_NAMESPACE=opendatahub`.
 3. Creates `MLflowOperator/default-mlflowoperator` and waits for `Ready=True`.
-4. Renders `config/samples/mlflow_v1_mlflow_minimal.yaml` locally with the
-   digest-pinned configured operand image and the repo e2e suite's 1Gi/3Gi
-   memory envelope, then applies that result in one API write.
-   The sample's tag-only image and 512Mi limit never reach the controller;
-   patching the Deployment alone is reverted by reconciliation.
+4. Configures the operator's `MLFLOW_IMAGE` with the digest-pinned operand image
+   and removes the sample's `spec.image` override. The 512Mi sample limit is
+   replaced with the repo e2e suite's proven 1Gi/3Gi envelope before one API
+   write; patching only the Deployment would be reverted by reconciliation.
 5. Waits until the generated Deployment's `mlflow` container actually shows the
    patched 3Gi limit, then waits for `MLflow/mlflow` to become
    `Available=True` and asserts `MLflowOperatorReady=True`.
 6. Asserts both `ServiceMonitor` resources exist and use `scheme: https`,
    `port: https` and `/metrics`.
-7. Asserts the operator Deployment, operator Pod and MLflow Pod use the expected
-   image, are Ready, and have zero restarts.
+7. Asserts the operator Deployment carries the configured `MLFLOW_IMAGE`, the
+   `MLflow` CR still has no image override, and the generated MLflow Deployment
+   and Pod use the configured digest. Operator and workload Pods must be Ready
+   with zero restarts.
 
 The configured Kind release normally installs a default `standard`
 StorageClass backed by `rancher.io/local-path`, so that dynamic provisioner is
@@ -185,10 +263,21 @@ The following commands and results were run in this working tree:
 
 ```text
 python3 -m py_compile scripts/validate_tekton_contracts.py      PASS
+python3 -m py_compile scripts/pr_build_scope.py                 PASS
+python3 -m py_compile scripts/verify_konflux_provenance.py      PASS
 bash -n scripts/validate-build.sh                               PASS
+bash -n scripts/validate-openshift.sh                           PASS
 shellcheck scripts/validate-build.sh                            PASS
+shellcheck scripts/validate-openshift.sh                        PASS
 actionlint .github/workflows/pr-build-validation.yml            PASS
+actionlint .github/workflows/openshift-validation.yml           PASS
 ./scripts/validate-build.sh static                              PASS
+python3 test/scripts/test_pr_build_scope.py                     PASS
+python3 test/scripts/test_validate_tekton_contracts.py          PASS
+python3 test/scripts/test_verify_konflux_provenance.py          PASS
+test/scripts/test_validate_build_cleanup.sh                     PASS
+
+scripts/validate-openshift.sh ... --render-only                 PASS
 
 PATH="/path/to/go1.26.0/bin:$PATH" SIM_GOTOOLCHAIN=local \
   ./scripts/validate-build.sh hermetic
@@ -224,6 +313,19 @@ reported:
 ✅ MLflowOperator and MLflow are Ready; both ServiceMonitors exist with lowercase https
 ```
 
+The final provenance verifier was also replayed against the real PR 290
+Konflux images:
+
+```text
+✅ operator: quay.io/opendatahub/mlflow-operator@sha256:fafd4bc8e66fd4887d8ef4a83253b395bcb6541bca3bf613567277a1b5818c3e matches revision 43b99fc16355f6dd2da12c4b3c5a1ebf758fed4d (PR 290)
+✅ tests: quay.io/opendatahub/mlflow-tests@sha256:0995f9acd1faa45881170d625d14f4fdc76e716ea934126fda5847cdcaee35bf matches revision 43b99fc16355f6dd2da12c4b3c5a1ebf758fed4d (PR 290)
+```
+
+That replay used the real registry `.att` manifests and their SLSA statements;
+it did not use the synthetic unit-test payload. No public key was available in
+the local environment, so the JSON correctly records
+`signatureCryptographicallyVerified: false` for that local replay.
+
 The exact amd64 Kind job has not been run locally; it is the GitHub Actions job
 defined by this workflow.
 
@@ -245,6 +347,8 @@ with `git diff` afterward; no injection remains.
 | Docker ignore nested input | Appended `api/go.sum` to `.dockerignore` | `❌ .dockerignore excludes required inputs for .tekton/mlflow-operator-pull-request.yaml: api/go.sum (excluded by 'api/go.sum')` |
 | Dockerfile-specific ignore | Added `Dockerfile.dockerignore` containing `go.sum` | `❌ Dockerfile.dockerignore excludes required inputs for .tekton/mlflow-operator-pull-request.yaml: go.sum (excluded by 'go.sum')` |
 | PipelineRun PR trigger | Changed the operator CEL target branch to `release` | `❌ .tekton/mlflow-operator-pull-request.yaml: pull_request CEL trigger does not match the simulator's base branch and repository; expected ... target_branch == "main" ...` |
+| PipelineRun source URL | Changed either PipelineRun's `git-url` to a fixed repository | `❌ ...: spec.params git-url must be '{{source_url}}' ...` |
+| PipelineRun revision | Changed either PipelineRun's `revision` from `{{revision}}` to `main` | `❌ ...: spec.params revision must be '{{revision}}' ...` |
 | Unsupported build args | Added a non-empty Tekton `build-args` value | `❌ .tekton/mlflow-operator-pull-request.yaml: build-args is not simulated; refusing to build an image that differs from the Konflux target` |
 | ServiceMonitor Go scheme | Changed to `monitoringv1.SchemeHTTPS` | `❌ operator self-metrics ServiceMonitor must use monitoringv1.Scheme("https")` |
 | ServiceMonitor fixture | Re-added `HTTP`/`HTTPS` to the CRD enum | `❌ test/crd/...: scheme enum must be exactly ['http', 'https'] ...` |
@@ -256,6 +360,8 @@ with `git diff` afterward; no injection remains.
 | Rendered image absence | Passed an empty actual or expected value | `❌ rendered image actual value is absent/empty` / `❌ rendered image expected value is empty` |
 | CRD runtime rejection | Applied a generated ServiceMonitor with `scheme: HTTPS` | `The ServiceMonitor "uppercase-scheme-fault" is invalid: spec.endpoints[0].scheme: Unsupported value: "HTTPS": supported values: "http", "https"` |
 | Kind integration | Built and deployed the uppercase-scheme operator | `error: timed out waiting for the condition on mlflowoperators/default-mlflowoperator`; operator log repeated `reconcile metrics ServiceMonitor ... Unsupported value: "HTTPS"` |
+| Skip scope | Classified a Dockerfile or `Dockerfile.dockerignore` change alongside documentation | Validation remains required; PR title and labels are not inputs to the decision |
+| TLS cleanup | Ran operator validation without `kubectl` after creating disposable TLS files | Non-zero exit; both pre-existing files remain byte-for-byte identical |
 
 The summary job was executed directly from the workflow YAML in six cases:
 all-success, deliberate skip, leaky skip, gate failure, empty skip decision,
@@ -333,6 +439,10 @@ If Kind cannot run on a developer host, the exact architecture proof is the
 - DSC condition propagation, module-handler rollout, bundle/CSV contents and
   platform GC races remain operator-only. They are listed above rather than
   claimed by this workflow.
+- Before `Build Validation Summary` becomes a required module check, an
+  OpenShift run must cover the candidate operator digest, the manifests from
+  the same source SHA and the intended MLflow digest. Kind deliberately mocks
+  service CA and TLS inputs and cannot supply that rollout evidence.
 - The operator image build uses the Red Hat Go toolset and therefore covers the
   FIPS compile; the fast hermetic preflight deliberately does not.
 - The local evidence above was gathered before the PR was opened; the

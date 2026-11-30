@@ -27,6 +27,9 @@ TEKTON_GLOB = ".tekton/*pull-request.yaml"
 WORKFLOW_PATH = ".github/workflows/pr-build-validation.yml"
 PIPELINE_PATH = "pipeline/multi-arch-container-build.yaml"
 REPOSITORY_URL = "https://github.com/opendatahub-io/mlflow-operator"
+SOURCE_URL_PARAM = "{{source_url}}"
+REVISION_PARAM = "{{revision}}"
+COMMIT_TAG_PARAM = "odh-pr-{{revision}}"
 PIPELINE_DEFAULTS: dict[str, Any] = {
     "hermetic": "false",
     "build-platforms": ["linux/x86_64"],
@@ -146,6 +149,27 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
         for required in ("output-image", "dockerfile", "path-context"):
             if not params.get(required):
                 fail(f"{relative}: spec.params is missing non-empty {required}")
+        for name, expected in (
+            ("git-url", SOURCE_URL_PARAM),
+            ("revision", REVISION_PARAM),
+        ):
+            if str(params.get(name)) != expected:
+                fail(
+                    f"{relative}: spec.params {name} must be {expected!r}, "
+                    f"got {params.get(name)!r}"
+                )
+        annotations = (document.get("metadata") or {}).get("annotations") or {}
+        expected_annotations = {
+            "build.appstudio.openshift.io/repo": f"{REPOSITORY_URL}?rev={REVISION_PARAM}",
+            "build.appstudio.redhat.com/commit_sha": REVISION_PARAM,
+            "build.appstudio.redhat.com/target_branch": "{{target_branch}}",
+        }
+        for name, expected in expected_annotations.items():
+            if annotations.get(name) != expected:
+                fail(
+                    f"{relative}: annotation {name} must be {expected!r}, "
+                    f"got {annotations.get(name)!r}"
+                )
         for unsupported in ("build-args", "build-args-file"):
             if param_has_value(params.get(unsupported)):
                 fail(
@@ -200,6 +224,19 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
         tags = params.get("additional-tags") or []
         if not isinstance(tags, list):
             fail(f"{relative}: additional-tags must be a list, got {tags!r}")
+        if COMMIT_TAG_PARAM not in [str(tag) for tag in tags]:
+            fail(
+                f"{relative}: additional-tags must include {COMMIT_TAG_PARAM!r} "
+                "so the workflow can resolve the image built for the checked-out SHA"
+            )
+
+        image_without_digest = image.split("@", 1)[0]
+        last_slash = image_without_digest.rfind("/")
+        last_colon = image_without_digest.rfind(":")
+        if last_colon > last_slash:
+            image_repository = image_without_digest[:last_colon]
+        else:
+            image_repository = image_without_digest
 
         targets[role] = {
             "role": role,
@@ -215,6 +252,8 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
             "hermetic": hermetic,
             "platforms": platforms,
             "additionalTags": [str(tag) for tag in tags],
+            "imageRepository": image_repository,
+            "commitTag": COMMIT_TAG_PARAM,
         }
 
     if set(targets) != set(ROLE_BY_REPOSITORY.values()):

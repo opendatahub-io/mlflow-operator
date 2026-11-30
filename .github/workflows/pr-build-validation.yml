@@ -4,25 +4,28 @@ name: PR Build Validation
 #   .tekton/mlflow-operator-pull-request.yaml
 #   .tekton/mlflow-tests-pull-request.yaml
 #
-# Skip with "[skip konflux-sim]" in the PR title or the "skip-konflux-sim" label.
-# The summary job is the only check that needs to be required in branch protection.
+# Documentation-only pull requests may skip validation. Any unclassified path
+# runs the build gate; metadata edits cannot override the decision.
+# The summary job is the candidate branch-protection check. Do not enable it as
+# required until the OpenShift service-CA/TLS evidence in docs/pr-build-validation.md
+# has been recorded for the candidate operator and MLflow digests.
 
 on:
   pull_request:
     branches:
       - main
-    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
   group: pr-build-validation-${{ github.event.pull_request.number || github.run_id }}
-  # Metadata edits must re-evaluate the skip decision, but must not cancel a
-  # running build. Only a new commit supersedes an in-flight validation.
+  # A new commit supersedes an in-flight validation.
   cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 env:
+  CHECKOUT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
   SIM_PYYAML_VERSION: '6.0.3'
   SIM_KUBERNETES_PY_VERSION: '33.1.0'
   SIM_KUSTOMIZE_VERSION: 'v5.7.1'
@@ -48,6 +51,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -55,65 +59,24 @@ jobs:
         id: check
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          EXPECTED_REF: ${{ env.CHECKOUT_REF }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          relevant_paths=(
-            Dockerfile
-            .dockerignore
-            Makefile
-            go.mod
-            go.sum
-            api
-            cmd
-            internal
-            charts
-            config
-            scripts
-            mlflow-tests
-            test/crd
-            test/e2e
-            .tekton
-            .github/actions/deploy
-            .github/test-infra
-            .github/workflows
-            AGENTS.md
-          )
-
+          actual_ref="$(git rev-parse HEAD)"
+          if [ "$actual_ref" != "$EXPECTED_REF" ]; then
+            echo "Checked out $actual_ref, expected source revision $EXPECTED_REF" >&2
+            exit 1
+          fi
+          echo "Source revision: $actual_ref"
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             echo "reason=manual dispatch" >> "$GITHUB_OUTPUT"
             echo "✅ Manual dispatch: validation will run"
-          elif [[ "$PR_TITLE" == *"[skip konflux-sim]"* ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "reason=PR title contains [skip konflux-sim]" >> "$GITHUB_OUTPUT"
-            echo "ℹ️  Validation skipped: PR title contains [skip konflux-sim]"
-          elif [[ ",${PR_LABELS}," == *",skip-konflux-sim,"* ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "reason=skip-konflux-sim label present" >> "$GITHUB_OUTPUT"
-            echo "ℹ️  Validation skipped: skip-konflux-sim label present"
           else
-            merge_base="$(git merge-base "origin/${BASE_REF}" HEAD)" || exit 1
-            # Match paths inside Git rather than parsing quoted --name-only
-            # output, which cannot reliably represent non-ASCII names.
-            set +e
-            git diff --quiet --no-renames "$merge_base" HEAD -- "${relevant_paths[@]}"
-            diff_status=$?
-            set -e
-            if [ "$diff_status" -eq 1 ]; then
-              echo "skip=false" >> "$GITHUB_OUTPUT"
-              echo "reason=relevant changes detected" >> "$GITHUB_OUTPUT"
-              echo "✅ Validation will run"
-            elif [ "$diff_status" -eq 0 ]; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "reason=no Konflux-relevant files changed" >> "$GITHUB_OUTPUT"
-              echo "ℹ️  Validation out of scope: no Konflux-relevant files changed"
-            else
-              echo "git diff failed with status $diff_status" >&2
-              exit "$diff_status"
-            fi
+            decision="$(python3 scripts/pr_build_scope.py --base-ref "$BASE_REF")"
+            printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "$decision"
           fi
 
   resolve-targets:
@@ -139,6 +102,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Install static parser dependency
@@ -174,6 +138,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Install static parser dependency
@@ -189,6 +154,115 @@ jobs:
           set -euo pipefail
           ./scripts/validate-build.sh static
 
+      - name: Run validation regression tests
+        run: |
+          set -euo pipefail
+          python3 test/scripts/test_pr_build_scope.py
+          python3 test/scripts/test_validate_tekton_contracts.py
+          python3 test/scripts/test_verify_konflux_provenance.py
+          test/scripts/test_validate_build_cleanup.sh
+
+  konflux-provenance:
+    name: Verify Konflux Image Provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    needs:
+      - check-skip
+      - resolve-targets
+    if: needs.check-skip.result == 'success' && needs.check-skip.outputs.should-skip != 'true'
+    env:
+      SOURCE_REPOSITORY: ${{ github.event.pull_request.head.repo.clone_url || format('https://github.com/{0}', github.repository) }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      KONFLUX_COSIGN_PUBLIC_KEY: ${{ vars.KONFLUX_COSIGN_PUBLIC_KEY }}
+    outputs:
+      operator-image: ${{ steps.verify.outputs.operator-image }}
+      operator-digest: ${{ steps.verify.outputs.operator-digest }}
+      tests-image: ${{ steps.verify.outputs.tests-image }}
+      tests-digest: ${{ steps.verify.outputs.tests-digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Install static parser dependency
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/sim-venv"
+          "$RUNNER_TEMP/sim-venv/bin/pip" install --disable-pip-version-check \
+            "pyyaml==${SIM_PYYAML_VERSION}"
+          echo "$RUNNER_TEMP/sim-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install skopeo
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+          skopeo --version
+
+      - name: Install cosign when signature verification is configured
+        if: env.KONFLUX_COSIGN_PUBLIC_KEY != ''
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          GOBIN="$RUNNER_TEMP/bin" go install \
+            "github.com/sigstore/cosign/v3/cmd/cosign@v3.0.6"
+          printf '%s\n' "$KONFLUX_COSIGN_PUBLIC_KEY" > "$RUNNER_TEMP/cosign.pub"
+          chmod 600 "$RUNNER_TEMP/cosign.pub"
+          "$RUNNER_TEMP/bin/cosign" version
+
+      - name: Verify both published images against the checked-out SHA
+        id: verify
+        env:
+          EXPECTED_REF: ${{ env.CHECKOUT_REF }}
+        run: |
+          set -euo pipefail
+          actual_ref="$(git rev-parse HEAD)"
+          if [ "$actual_ref" != "$EXPECTED_REF" ]; then
+            echo "Checked out $actual_ref, expected source revision $EXPECTED_REF" >&2
+            exit 1
+          fi
+
+          args=(
+            --all
+            --source-sha "$EXPECTED_REF"
+            --source-repository "$SOURCE_REPOSITORY"
+            --repository "$GITHUB_REPOSITORY"
+            --wait-seconds 1800
+            --poll-seconds 30
+            --output "$RUNNER_TEMP/konflux-provenance.json"
+          )
+          if [ -n "$PR_NUMBER" ]; then
+            args+=(--pull-request "$PR_NUMBER")
+          fi
+          if [ -n "${KONFLUX_COSIGN_PUBLIC_KEY:-}" ]; then
+            args+=(
+              --cosign "$RUNNER_TEMP/bin/cosign"
+              --cosign-public-key "$RUNNER_TEMP/cosign.pub"
+            )
+          fi
+          python3 scripts/verify_konflux_provenance.py "${args[@]}"
+
+          {
+            echo "operator-image=$(jq -r '.roles.operator.image' "$RUNNER_TEMP/konflux-provenance.json")"
+            echo "operator-digest=$(jq -r '.roles.operator.digest' "$RUNNER_TEMP/konflux-provenance.json")"
+            echo "tests-image=$(jq -r '.roles.tests.image' "$RUNNER_TEMP/konflux-provenance.json")"
+            echo "tests-digest=$(jq -r '.roles.tests.digest' "$RUNNER_TEMP/konflux-provenance.json")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload provenance evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: konflux-provenance
+          path: ${{ runner.temp }}/konflux-provenance.json
+          retention-days: 30
+          if-no-files-found: error
+
   go-hermetic-preflight:
     name: Hermetic Build Preflight
     runs-on: ubuntu-latest
@@ -203,6 +277,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Install static parser dependency
@@ -256,6 +331,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Free disk space
@@ -329,6 +405,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Free disk space
@@ -383,6 +460,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Download the operator image
@@ -461,6 +539,7 @@ jobs:
       - operator-image
       - mlflow-tests-image
       - operator-integration-kind
+      - konflux-provenance
     if: always()
     steps:
       - name: Check results
@@ -474,6 +553,9 @@ jobs:
           OPERATOR_IMAGE: ${{ needs.operator-image.result }}
           TESTS_IMAGE: ${{ needs.mlflow-tests-image.result }}
           OPERATOR_KIND: ${{ needs.operator-integration-kind.result }}
+          PROVENANCE: ${{ needs.konflux-provenance.result }}
+          PROVENANCE_OPERATOR_IMAGE: ${{ needs.konflux-provenance.outputs.operator-image }}
+          PROVENANCE_TESTS_IMAGE: ${{ needs.konflux-provenance.outputs.tests-image }}
         run: |
           set -euo pipefail
           echo "## Konflux Build Simulation Results"
@@ -486,14 +568,14 @@ jobs:
 
           if [ "$SKIP" = "true" ]; then
             failed=false
-            for result in "$RESOLVE" "$STATIC" "$HERMETIC" "$OPERATOR_IMAGE" "$TESTS_IMAGE" "$OPERATOR_KIND"; do
+            for result in "$RESOLVE" "$STATIC" "$HERMETIC" "$OPERATOR_IMAGE" "$TESTS_IMAGE" "$OPERATOR_KIND" "$PROVENANCE"; do
               if [ "$result" != "skipped" ]; then
                 failed=true
               fi
             done
             if [ "$failed" = "true" ]; then
               echo "❌ Validation was marked skipped, but at least one job did not skip cleanly."
-              echo "Resolve=${RESOLVE} Static=${STATIC} Hermetic=${HERMETIC} OperatorImage=${OPERATOR_IMAGE} TestsImage=${TESTS_IMAGE} OperatorKind=${OPERATOR_KIND}"
+              echo "Resolve=${RESOLVE} Static=${STATIC} Hermetic=${HERMETIC} OperatorImage=${OPERATOR_IMAGE} TestsImage=${TESTS_IMAGE} OperatorKind=${OPERATOR_KIND} Provenance=${PROVENANCE}"
               exit 1
             fi
             echo "✅ Validation not required: ${REASON:-explicit skip}"
@@ -513,10 +595,13 @@ jobs:
           echo "| Operator Image | ${OPERATOR_IMAGE} |"
           echo "| MLflow Tests Image | ${TESTS_IMAGE} |"
           echo "| Operator Integration (Kind) | ${OPERATOR_KIND} |"
+          echo "| Konflux Image Provenance | ${PROVENANCE} |"
+          echo "| Provenance Operator Image | ${PROVENANCE_OPERATOR_IMAGE:-not available} |"
+          echo "| Provenance Tests Image | ${PROVENANCE_TESTS_IMAGE:-not available} |"
           echo ""
 
           failed=false
-          for result in "$RESOLVE" "$STATIC" "$HERMETIC" "$OPERATOR_IMAGE" "$TESTS_IMAGE" "$OPERATOR_KIND"; do
+          for result in "$RESOLVE" "$STATIC" "$HERMETIC" "$OPERATOR_IMAGE" "$TESTS_IMAGE" "$OPERATOR_KIND" "$PROVENANCE"; do
             if [ "$result" != "success" ]; then
               failed=true
             fi
