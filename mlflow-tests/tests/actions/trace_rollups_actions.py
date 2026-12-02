@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 ROLLUPS_CRONJOB_NAME = "mlflow-trace-rollups"
 ROLLUPS_CONTAINER_NAME = "mlflow-trace-rollups"
+ROLLUPS_TEST_SCHEDULE = "0 0 29 2 *"
+ROLLUPS_TEST_TIME_ZONE = "Etc/UTC"
 DB_CREDENTIALS_SECRET_NAME = "mlflow-db-credentials"
 BACKEND_STORE_URI_SECRET_KEY = "backend-store-uri"
 BACKEND_STORE_ENV_NAME = "MLFLOW_BACKEND_STORE_URI"
@@ -171,7 +173,7 @@ def _seed_trace_batch(
     return trace_ids, observed_latencies_ms, span_ids_by_trace_id
 
 
-def _expected_rollup_values(latencies_ms: list[int]) -> dict[str, int]:
+def expected_rollup_values(latencies_ms: list[int]) -> dict[str, int]:
     return {
         "trace_count": len(latencies_ms),
         "latency_sum": sum(latencies_ms),
@@ -500,8 +502,8 @@ def _read_backend_uri(core_api: client.CoreV1Api, namespace: str) -> str:
         raise RuntimeError("Harness PostgreSQL Secret has an invalid encoded URI") from None
 
 
-def action_prepare_trace_rollups(test_context: TestContext) -> None:
-    """Capture the harness backend and verify tracking and CronJob wiring."""
+def prepare_rollup_backend(test_context: TestContext) -> dict[str, Any]:
+    """Open the harness tracking database, including on a pre-rollup MLflow source."""
     ClientManager.load_k8s_config()
     namespace = Config.MLFLOW_NAMESPACE
     core_api = client.CoreV1Api()
@@ -563,55 +565,6 @@ def action_prepare_trace_rollups(test_context: TestContext) -> None:
     ):
         pytest.fail("Tracking Deployment is not ready on the harness backend Secret")
 
-    try:
-        cronjob = batch_api.read_namespaced_cron_job(
-            name=ROLLUPS_CRONJOB_NAME, namespace=namespace
-        )
-    except ApiException as exc:
-        if exc.status == 404:
-            exc.reason = (
-                f"{exc.reason or 'Not Found'}\n"
-                "The eligible trace-rollup smoke test expected the MLflow operator to "
-                f"create CronJob {ROLLUPS_CRONJOB_NAME!r} in namespace {namespace!r}."
-            )
-        raise
-    rollup_container = next(
-        (
-            container
-            for container in cronjob.spec.job_template.spec.template.spec.containers
-            if container.name == ROLLUPS_CONTAINER_NAME
-        ),
-        None,
-    )
-    if (
-        rollup_container is None
-        or not _backend_uses_harness_secret(rollup_container.env)
-    ):
-        pytest.fail("Trace-rollup CronJob does not use the harness backend Secret")
-    if not cronjob.metadata.uid:
-        pytest.fail("Trace-rollup CronJob has no UID")
-
-    expected_schedule = "0 0 29 2 *"
-    expected_time_zone = "Etc/UTC"
-    rollups_spec = spec.get("traceRollups") or {}
-    if (
-        rollups_spec.get("schedule") != expected_schedule
-        or rollups_spec.get("timeZone") != expected_time_zone
-    ):
-        pytest.fail(
-            f"Expected the harness to set traceRollups.schedule={expected_schedule!r} "
-            f"and traceRollups.timeZone={expected_time_zone!r}; got {rollups_spec!r}"
-        )
-    if (
-        cronjob.spec.schedule != expected_schedule
-        or cronjob.spec.time_zone != expected_time_zone
-    ):
-        pytest.fail(
-            "Trace-rollup CronJob timing does not match the MLflow CR: "
-            f"schedule={cronjob.spec.schedule!r} (expected {expected_schedule!r}), "
-            f"time_zone={cronjob.spec.time_zone!r} (expected {expected_time_zone!r})"
-        )
-
     database_pod = _database_pod(core_api=core_api)
     if not database_pod:
         pytest.fail("Harness PostgreSQL pod was not found")
@@ -640,26 +593,89 @@ def action_prepare_trace_rollups(test_context: TestContext) -> None:
         )
 
     state.update(
-        {
-            "backend_secret_name": DB_CREDENTIALS_SECRET_NAME,
-            "cronjob": cronjob,
-            "expected_schedule": expected_schedule,
-            "expected_time_zone": expected_time_zone,
-            "cronjob_schedule": cronjob.spec.schedule,
-            "cronjob_time_zone": cronjob.spec.time_zone,
-            "rollup_passes": 0,
-            "rollup_job_names": [],
-            "test_created_job_names": [],
-            "expected_rollup_passes": [],
-            "api_metric_passes": [],
-            "trace_status_passes": [],
-        }
+        backend_secret_name=DB_CREDENTIALS_SECRET_NAME,
+        rollup_passes=0,
+        rollup_job_names=[],
+        test_created_job_names=[],
+        expected_rollup_passes=[],
+        api_metric_passes=[],
+        trace_status_passes=[],
     )
+    return spec
+
+
+def prepare_rollup_cronjob(state: dict[str, Any]) -> client.V1CronJob:
+    """Verify the live Job template uses the same harness PostgreSQL Secret."""
+    namespace = state["namespace"]
+    batch_api = state["batch_api"]
+    try:
+        cronjob = batch_api.read_namespaced_cron_job(
+            name=ROLLUPS_CRONJOB_NAME, namespace=namespace
+        )
+    except ApiException as exc:
+        if exc.status == 404:
+            exc.reason = (
+                f"{exc.reason or 'Not Found'}\n"
+                "Expected the MLflow operator to "
+                f"create CronJob {ROLLUPS_CRONJOB_NAME!r} in namespace {namespace!r}."
+            )
+        raise
+    rollup_container = next(
+        (
+            container
+            for container in cronjob.spec.job_template.spec.template.spec.containers
+            if container.name == ROLLUPS_CONTAINER_NAME
+        ),
+        None,
+    )
+    if (
+        rollup_container is None
+        or not _backend_uses_harness_secret(rollup_container.env)
+    ):
+        pytest.fail("Trace-rollup CronJob does not use the harness backend Secret")
+    if not cronjob.metadata.uid:
+        pytest.fail("Trace-rollup CronJob has no UID")
+
+    assert cronjob.spec.suspend is not True, "Trace-rollup scheduling is suspended"
+    state["cronjob"] = cronjob
     logger.info(
         "Using harness PostgreSQL database %s; tracking and %s both reference Secret %s",
-        database,
-        ROLLUPS_CRONJOB_NAME,
-        DB_CREDENTIALS_SECRET_NAME,
+        state["database"], ROLLUPS_CRONJOB_NAME, DB_CREDENTIALS_SECRET_NAME,
+    )
+    return cronjob
+
+
+def action_prepare_trace_rollups(test_context: TestContext) -> None:
+    """Verify the smoke deployment uses the non-firing rollup schedule."""
+    spec = prepare_rollup_backend(test_context)
+    state = test_context.trace_rollups_state
+    cronjob = prepare_rollup_cronjob(state)
+    expected_schedule = ROLLUPS_TEST_SCHEDULE
+    expected_time_zone = ROLLUPS_TEST_TIME_ZONE
+    rollups_spec = spec.get("traceRollups") or {}
+    if (
+        rollups_spec.get("schedule") != expected_schedule
+        or rollups_spec.get("timeZone") != expected_time_zone
+    ):
+        pytest.fail(
+            f"Expected the harness to set traceRollups.schedule={expected_schedule!r} "
+            f"and traceRollups.timeZone={expected_time_zone!r}; got {rollups_spec!r}"
+        )
+    if (
+        cronjob.spec.schedule != expected_schedule
+        or cronjob.spec.time_zone != expected_time_zone
+    ):
+        pytest.fail(
+            "Trace-rollup CronJob timing does not match the MLflow CR: "
+            f"schedule={cronjob.spec.schedule!r} (expected {expected_schedule!r}), "
+            f"time_zone={cronjob.spec.time_zone!r} (expected {expected_time_zone!r})"
+        )
+
+    state.update(
+        expected_schedule=expected_schedule,
+        expected_time_zone=expected_time_zone,
+        cronjob_schedule=cronjob.spec.schedule,
+        cronjob_time_zone=cronjob.spec.time_zone,
     )
 
 
@@ -693,7 +709,7 @@ def action_seed_trace_rollup_traces(test_context: TestContext) -> None:
             "end_time_ms": boundary_ms + MS_PER_DAY - 1,
         }
     )
-    state["expected"] = _expected_rollup_values(observed_latencies_ms)
+    state["expected"] = expected_rollup_values(observed_latencies_ms)
     state["expected_rollup_passes"].append(dict(state["expected"]))
     logger.info(
         "Seeded %s backdated traces in experiment %s; trace IDs: %s",
@@ -735,7 +751,7 @@ def action_seed_additional_trace_rollup_traces(test_context: TestContext) -> Non
     state["expected_span_ids_by_trace_id"].update(additional_span_ids_by_trace_id)
     latencies_by_day = state["trace_latencies_by_day"]
     latencies_by_day[_utc_day(additional_start_time_ms)].extend(observed_latencies_ms)
-    state["expected"] = _expected_rollup_values(
+    state["expected"] = expected_rollup_values(
         [latency for latencies in latencies_by_day.values() for latency in latencies]
     )
     state["expected_rollup_passes"].append(dict(state["expected"]))
@@ -1065,8 +1081,8 @@ def _delete_seeded_traces(
     logger.info("Cleaned up seeded traces in smoke experiment %s", experiment_id)
 
 
-def action_cleanup_trace_rollups(test_context: TestContext) -> None:
-    """Remove this smoke test's Jobs, source traces, and database rollup state."""
+def action_cleanup_trace_rollups(test_context: TestContext, *, preserve_dataset: bool = False) -> None:
+    """Release Jobs and connections, retaining data when handing it to an upgrade phase."""
     state = test_context.trace_rollups_state
     if not state:
         return
@@ -1081,7 +1097,7 @@ def action_cleanup_trace_rollups(test_context: TestContext) -> None:
                 f"Could not confirm deletion of rollup Job {job_name}: {exc}"
             )
 
-    experiment_id = state.get("experiment_id")
+    experiment_id = None if preserve_dataset else state.get("experiment_id")
     trace_ids = state.get("trace_ids")
     if experiment_id and cleanup_errors:
         logger.warning(
