@@ -74,7 +74,10 @@ def pytest_configure(config):
 def _get_configured_workspaces() -> list[str]:
     """Return the workspaces for the current pytest phase."""
     if is_upgrade_phase():
-        return [get_upgrade_test_workspace()]
+        workspace = get_upgrade_test_workspace()
+        if Config.OPENSHIFT_TRACE_ROLLUP_UPGRADE:
+            return [workspace, f"{workspace}-isolation"]
+        return [workspace]
     return Config.WORKSPACES
 
 

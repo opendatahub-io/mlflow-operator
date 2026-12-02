@@ -155,6 +155,9 @@ Other:
                         suites, reused deployments/infrastructure, and explicit external
                         PostgreSQL hosts are excluded. A missing rollup CronJob fails the
                         enabled smoke test instead of silently skipping it.
+  upgrade_trace_rollups_enabled
+                        Exported by upgrade phases for harness PostgreSQL, including
+                        the post phase that reuses the pre-upgrade deployment.
   upgrade_test_workspace Static workspace namespace for upgrade pytest phases. During
                         upgrade-phase runs, the harness derives workspaces and RBAC
                         setup from this namespace automatically.
@@ -233,6 +236,7 @@ done
 # Create the results dir before any early exit so config/CSV/deploy aborts can
 # still emit JUnit XML into the directory Jenkins archives.
 TEST_RESULTS_DIR="${TEST_RESULTS_DIR:-/mlflow/results}"
+export TEST_RESULTS_DIR
 mkdir -p "$TEST_RESULTS_DIR"
 
 harness_junit_path() {
@@ -589,6 +593,9 @@ RANDOM_SUFFIX=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'a-z0-9' | head -c 8)
 WORKSPACE_LIST="${workspaces:-workspace1-${RANDOM_SUFFIX},workspace2-${RANDOM_SUFFIX}}"
 if [ -n "$INFERRED_UPGRADE_PHASE" ]; then
     WORKSPACE_LIST="$UPGRADE_TEST_WORKSPACE"
+    if [ "${OPENSHIFT_TRACE_ROLLUP_UPGRADE:-false}" = "true" ]; then
+        WORKSPACE_LIST+=",${UPGRADE_TEST_WORKSPACE}-isolation"
+    fi
 fi
 # Export so pytest (Config.WORKSPACES) reads the same names RBAC is set up for
 export workspaces="$WORKSPACE_LIST"
@@ -1177,14 +1184,23 @@ run_suite_body() {
     echo "  Suite: storage=${STORAGE_TYPE} backend=${BACKEND_STORE} registry=${REGISTRY_STORE}"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-    # The smoke test inspects the harness PostgreSQL pod and requires a CronJob.
+    # Upgrade post phases reconnect to the PostgreSQL database from the pre phase.
     local rollup_smoke_enabled=false
-    if [ "$SKIP_DEPLOYMENT" != "true" ] \
-        && [ "$SKIP_INFRASTRUCTURE" != "true" ] \
-        && [[ "$BACKEND_STORE" == "postgres" || "$BACKEND_STORE" == "postgresql" ]] \
-        && [ -z "${DB_HOST:-}" ] \
-        && [[ "$STORAGE_TYPE" == "s3" || "$STORAGE_TYPE" == "externals3" ]]; then
-        rollup_smoke_enabled=true
+    local upgrade_rollups_enabled=false
+    local configure_rollup_schedule=false
+    if [ "$SKIP_INFRASTRUCTURE" != "true" ] && [ -z "${DB_HOST:-}" ] \
+        && [[ "$BACKEND_STORE" == "postgres" || "$BACKEND_STORE" == "postgresql" ]]; then
+        if [ -n "$INFERRED_UPGRADE_PHASE" ]; then
+            upgrade_rollups_enabled=true
+            # Leave the legacy source CR untouched so upgrade exercises SQL defaults.
+            if [[ "$INFERRED_UPGRADE_PHASE" == pre_upgrade && "$MLFLOW_TEST_SUPPORTED_VERSION" =~ ^v?([0-9]+)\.([0-9]+) ]] \
+                && (( BASH_REMATCH[1] > 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] >= 17) )); then
+                configure_rollup_schedule=true
+            fi
+        elif [ "$SKIP_DEPLOYMENT" != "true" ] && [[ "$STORAGE_TYPE" == "s3" || "$STORAGE_TYPE" == "externals3" ]]; then
+            rollup_smoke_enabled=true
+            configure_rollup_schedule=true
+        fi
     fi
 
     # ── Workspace namespaces (idempotent) ────────────────────────────────────────
@@ -1224,12 +1240,16 @@ run_suite_body() {
             fi
         fi
         [ -n "${MLFLOW_RESOLVED_IMAGE}" ] && deploy_args+=(--mlflow-image "$MLFLOW_RESOLVED_IMAGE")
+        if [ -n "$INFERRED_UPGRADE_PHASE" ] && \
+            [ "${OPENSHIFT_TRACE_ROLLUP_UPGRADE:-false}" = "true" ]; then
+            deploy_args+=(--use-operator-mlflow-image)
+        fi
 
         [ -n "${POSTGRES_IMAGE:-}"  ] && deploy_args+=(--postgres-image  "$POSTGRES_IMAGE")
         [ -n "${SEAWEEDFS_IMAGE:-}" ] && deploy_args+=(--seaweedfs-image "$SEAWEEDFS_IMAGE")
         [ -n "${DB_SSLMODE:-}"      ] && deploy_args+=(--postgres-sslmode "$DB_SSLMODE")
         [ -n "${TRACE_ARCHIVAL_RETENTION:-}" ] && deploy_args+=(--trace-archival-retention "$TRACE_ARCHIVAL_RETENTION")
-        [ "$rollup_smoke_enabled" = "true" ] && deploy_args+=(--trace-rollups-smoke)
+        [ "$configure_rollup_schedule" = "true" ] && deploy_args+=(--trace-rollups-smoke)
         [ "${POSTGRES_TLS:-false}"  = "true" ] && deploy_args+=(--postgres-tls)
         [ "${SEAWEEDFS_TLS:-false}" = "true" ] && deploy_args+=(--seaweedfs-tls)
         [ -n "${CA_BUNDLE_PATH:-}"      ] && deploy_args+=(--ca-bundle-path       "$CA_BUNDLE_PATH")
@@ -1529,6 +1549,7 @@ run_suite_body() {
         fi
     fi
     export trace_rollups_enabled="$rollup_smoke_enabled"
+    export upgrade_trace_rollups_enabled="$upgrade_rollups_enabled"
 
     local results_file="${TEST_RESULTS_DIR}/xunit_report_${STORAGE_TYPE}.xml"
     echo "  Running tests (output: $results_file)..."
