@@ -14,6 +14,7 @@ from typing import ClassVar
 
 import mlflow
 import pytest
+from kubernetes import client
 
 from .actions import (
     action_create_experiment,
@@ -27,10 +28,10 @@ from .base import TestBase
 from .actions.trace_prepopulation_actions import (
     TRACE_MODEL_NAME,
     TRACE_MODEL_PROVIDER,
+    _assert_source_revision,
     _database_query,
     _seed_traces,
 )
-from kubernetes import client
 from .constants.config import Config
 from .shared import TestData, TestStep
 from .validations import (
@@ -113,6 +114,7 @@ class TestTraceAnalyticsPrepopulation(TestBase):
         if results_dir:
             state = self.test_context.prepopulation_state
             late = _seed_traces(self.test_context, state, 1, "migration-only")
+            _assert_source_revision(client.CoreV1Api(), state)
             if _database_query(
                 client.CoreV1Api(),
                 state,
@@ -139,5 +141,12 @@ class TestTraceAnalyticsPrepopulation(TestBase):
                 for key in ("root_span_id", "child_span_id")
             ]
             (Path(results_dir) / "trace-migration-expectations.json").write_text(
-                json.dumps(expected), encoding="utf-8"
+                json.dumps({
+                    "source_revision": state["revision_before"],
+                    "spans": expected,
+                    "assessment": {
+                        "id": state["assessment_id"],
+                        "trace_id": state["payloads"]["initial"][0]["trace_id"],
+                    },
+                }), encoding="utf-8"
             )

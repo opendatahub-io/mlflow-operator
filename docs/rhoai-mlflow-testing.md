@@ -15,7 +15,7 @@ runtime and upgrade validation already checked into this repository.
 | Does the MLflow fork itself still work? | [`opendatahub-io/mlflow`](https://github.com/opendatahub-io/mlflow) | [`master.yml`](https://github.com/opendatahub-io/mlflow/blob/master/.github/workflows/master.yml), [`e2e.yml`](https://github.com/opendatahub-io/mlflow/blob/master/.github/workflows/e2e.yml), [`tests/store/db/test_migration_gap.py`](https://github.com/opendatahub-io/mlflow/blob/master/tests/store/db/test_migration_gap.py) |
 | Does the operator still deploy and exercise the current MLflow runtime? | [`opendatahub-io/mlflow-operator`](https://github.com/opendatahub-io/mlflow-operator) | [`.github/workflows/integration-tests.yml`](https://github.com/opendatahub-io/mlflow-operator/blob/main/.github/workflows/integration-tests.yml), [`mlflow-tests/images/test-run.sh`](https://github.com/opendatahub-io/mlflow-operator/blob/main/mlflow-tests/images/test-run.sh) |
 | Does upgrade state survive seeded and current-version upgrade flows? | [`opendatahub-io/mlflow-operator`](https://github.com/opendatahub-io/mlflow-operator) | [`.github/workflows/upgrade-validation.yml`](https://github.com/opendatahub-io/mlflow-operator/blob/main/.github/workflows/upgrade-validation.yml), [`test/e2e/upgrade_e2e_test.go`](https://github.com/opendatahub-io/mlflow-operator/blob/main/test/e2e/upgrade_e2e_test.go) |
-| Does the trace analytics prepopulation Job work against a live predecessor-schema deployment? | [`opendatahub-io/mlflow-operator`](https://github.com/opendatahub-io/mlflow-operator) | [`.github/workflows/trace-analytics-prepopulation.yml`](https://github.com/opendatahub-io/mlflow-operator/blob/main/.github/workflows/trace-analytics-prepopulation.yml), `mlflow-tests -m trace_analytics_prepopulation` |
+| Does the trace analytics prepopulation Job work against a live RHOAI 3.5 MLflow operand? | [`opendatahub-io/mlflow-operator`](https://github.com/opendatahub-io/mlflow-operator) | [Kind workflow (on demand and opt-in weekly)](../.github/workflows/trace-analytics-prepopulation.yml), `mlflow-tests -m trace_analytics_prepopulation` |
 | Did a PR change the stable upgrade topology or CRD shape in a risky way? | [`opendatahub-io/mlflow-operator`](https://github.com/opendatahub-io/mlflow-operator) | [`.github/workflows/operator-chaos.yml`](https://github.com/opendatahub-io/mlflow-operator/blob/main/.github/workflows/operator-chaos.yml), [`chaos/knowledge/mlflow.yaml`](https://github.com/opendatahub-io/mlflow-operator/blob/main/chaos/knowledge/mlflow.yaml) |
 | Which external shift-left jobs run against the same MLflow test image? | [Jenkins](https://gitlab.cee.redhat.com/ods/jenkins) | [`components/mlflow/main.yaml`](https://gitlab.cee.redhat.com/ods/jenkins/-/blob/master/resources/configs/components-testing/components/mlflow/main.yaml), [`testsRunners.groovy`](https://gitlab.cee.redhat.com/ods/jenkins/-/blob/master/vars/testsRunners.groovy), [`upgradeRHOAI.groovy`](https://gitlab.cee.redhat.com/ods/jenkins/-/blob/master/vars/upgradeRHOAI.groovy) |
 
@@ -142,11 +142,25 @@ splits upgrade coverage into three pieces:
 
 ### Trace analytics prepopulation validation
 
-[`.github/workflows/trace-analytics-prepopulation.yml`](../.github/workflows/trace-analytics-prepopulation.yml)
-runs `trace_analytics_prepopulation` against a live MLflow 3.16.0 fixture at
-Alembic revision `b7e2c1a4d9f3`, using the current runtime image for the Job.
-The fixture pairs `.github/test-infra/trace-analytics-prepopulation/Dockerfile`
-with an operator built using `SUPPORTED_MLFLOW_VERSION_OVERRIDE`.
+The [Kind workflow](../.github/workflows/trace-analytics-prepopulation.yml) pins
+the [RHOAI 3.5.4 source operand digest](https://github.com/red-hat-data-services/RHOAI-Build-Config/blob/b7ea2bf5b66d66fbb56778dd27616dccad6a4e84/catalog/v4.22/rhods-operator/catalog.yaml#L43755-L43756)
+directly in `SOURCE_IMAGE` for both manual and scheduled runs. The manual input
+`rhoai_target_image` selects a pullable, digest-pinned 3.6 candidate with the
+compatibility patch. The workflow requires authorized registry access and does
+not run on pushes or pull requests. It verifies that the source operand ships
+MLflow 3.14.0 at `a8b9c0d1e2f3`. It builds the source-side operator from the same
+checkout as the target operator using `SUPPORTED_MLFLOW_VERSION_OVERRIDE`; neither is a shipped
+RHOAI operator. This is a **Kind component test**, not an OpenShift/OLM hop.
+
+After the first successful manual run with the pinned source, set the repository
+variable `RHOAI_PREPOPULATION_TARGET_IMAGE` to the passing target digest, then
+set `RHOAI_PREPOPULATION_WEEKLY_ENABLED=true` to run
+every Tuesday at 07:17 UTC. Leave it disabled until a baseline passes. An
+enabled run fails if the target reference is missing or invalid, or either
+image can't be pulled.
+GitHub schedules run the workflow on the default branch; enable this only in a
+trusted repository where that checkout is still compatible with the target
+operand. Update the baseline only after a new pair passes manually.
 
 The test seeds traces and SQL-backed spans through OTLP, verifies backfilled
 values and trace/span rerun idempotency via PostgreSQL `xmin`, and checks that
@@ -155,13 +169,22 @@ for migration overlap. PostgreSQL TLS is enabled with the live Deployment's
 CA-bundle and libpq trust settings. SQL probes have bounded execution and
 sanitized failures.
 
-After prepopulation, CI stops the predecessor operator, waits for its pods to
-terminate, switches images, and verifies the final operator-managed migration.
-No suitable published ODH/RHOAI predecessor image has been identified: this
-validates the schema transition, not a supported RHOAI source-release path.
-Keep predecessor pins aligned with the migration's required schema revision;
-a target-version bump alone does not change them. See the
-[administrator runbook](trace-analytics-prepopulation.md) for production checks.
+The harness checks the live source head (`TRACE_PREPOPULATION_SOURCE_REVISION`)
+before and after each sample Job. A missing, skipped, or failed live testcase
+blocks the final upgrade. After prepopulation, the workflow stops the source-side
+operator, switches to the target operator and candidate operand, and verifies the
+final operator-managed migration. The same candidate runs the Job and migration.
+
+For release validation, provision disposable OpenShift environments from the
+exact shipped source bundle, use the matching release target operator and the
+candidate operand, and compare matched databases with and without the Job. Use
+the same live pytest on an isolated harness-compatible deployment (including
+its labeled PostgreSQL pod, test workspaces, and test credentials), and require
+its JUnit testcase to pass with `test/scripts/verify_prepopulation_report.py`.
+Do not use the Kind workflow as a substitute. Skip the optional Job if the
+database already ran `75868b020152` (for example, a normal 3.6 patch upgrade) or
+if the release hop or target image is unverified. The standard upgrade remains
+unchanged. See the [administrator runbook](trace-analytics-prepopulation.md).
 
 For local reproduction or OpenShift reuse flows, start with
 [`mlflow-tests/images/README.md`](../mlflow-tests/images/README.md) rather than

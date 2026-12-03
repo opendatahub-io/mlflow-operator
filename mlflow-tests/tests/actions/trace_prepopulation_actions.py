@@ -59,10 +59,6 @@ MLFLOW_CR_NAME = "mlflow"
 MIGRATION_JOB_LABEL = "mlflow.opendatahub.io/migration-job=true"
 MIGRATION_FORCE_ANNOTATION = "mlflow.opendatahub.io/force-migrate"
 
-# The prepopulation command refuses any other revision; the predecessor
-# deployment must serve at exactly this schema.
-PREDECESSOR_SCHEMA_REVISION = "b7e2c1a4d9f3"
-
 POSTGRES_POD_LABEL = "app=mlflow-postgres"
 DATABASE_POD_TIMEOUT_SECONDS = 120
 DATABASE_QUERY_TIMEOUT_SECONDS = 60
@@ -614,11 +610,23 @@ def _build_prepopulate_job(
         container["volumeMounts"].extend(ca_bundle["volumeMounts"])
         container["env"].extend(ca_bundle["env"])
     args = container["args"]
-    try:
-        batch_size_index = args.index("--batch-size")
-    except ValueError:
-        pytest.fail("Sample prepopulation Job args do not carry --batch-size")
-    args[batch_size_index + 1] = state["batch_size"]
+    if len(args) == 1 and isinstance(args[0], str):
+        # The sample wraps the command in an inline Python script; set the
+        # batch size inside the script string.
+        script, replacements = re.subn(
+            r'"--batch-size", "\d+"',
+            f'"--batch-size", "{state["batch_size"]}"',
+            args[0],
+        )
+        if replacements != 1:
+            pytest.fail("Sample prepopulation Job script does not carry --batch-size")
+        args[0] = script
+    else:
+        try:
+            batch_size_index = args.index("--batch-size")
+        except ValueError:
+            pytest.fail("Sample prepopulation Job args do not carry --batch-size")
+        args[batch_size_index + 1] = state["batch_size"]
 
     return client.ApiClient().deserialize(
         _JsonObjectPayload(json.dumps(sample)), "V1Job"
@@ -754,6 +762,7 @@ def _run_prepopulate_job(
     batch_api = client.BatchV1Api()
     core_api = client.CoreV1Api()
 
+    _assert_source_revision(core_api, state)
     job_name = f"{PREPOPULATION_JOB_PREFIX}-{run_key}-{uuid.uuid4().hex[:8]}"
     batch_api.create_namespaced_job(
         _operator_namespace(), _build_prepopulate_job(state, job_name)
@@ -797,6 +806,7 @@ def _run_prepopulate_job(
             continue
 
         # Job completed: parse output, then take a final liveness sample.
+        _assert_source_revision(core_api, state)
         error = _api_probe(test_context)
         if error is not None:
             api_errors.append(error)
@@ -849,11 +859,26 @@ def _job_pod_logs(core_api: client.CoreV1Api, job_name: str) -> str:
     )
 
 
+def _assert_source_revision(core_api: client.CoreV1Api, state: dict[str, Any]) -> None:
+    revision = _query_revision(core_api, state)
+    if revision != state["revision_before"]:
+        pytest.fail(
+            f"Alembic revision changed during prepopulation: expected "
+            f"{state['revision_before']!r}, found {revision!r}."
+        )
+
+
 def action_prepare_trace_prepopulation(test_context: TestContext) -> None:
     """Resolve primary backend wiring and capture the pre-run state."""
     ClientManager.load_k8s_config()
     core_api = client.CoreV1Api()
     apps_api = client.AppsV1Api()
+
+    expected_revision = Config.TRACE_PREPOPULATION_SOURCE_REVISION
+    if not re.fullmatch(r"[0-9a-f]{12}", expected_revision):
+        pytest.fail("Set TRACE_PREPOPULATION_SOURCE_REVISION to the fixture's expected Alembic head")
+    if not Config.TRACE_PREPOPULATION_IMAGE:
+        pytest.fail("Set trace_prepopulate_image to the candidate target image")
 
     state: dict[str, Any] = {
         "namespace": _operator_namespace(),
@@ -861,14 +886,17 @@ def action_prepare_trace_prepopulation(test_context: TestContext) -> None:
         "exercise_started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
         "cr_before": _cr_snapshot(),
     }
+    expected_image = Config.TRACE_PREPOPULATION_SOURCE_IMAGE
+    if expected_image and state["cr_before"]["deployment_image"] != expected_image:
+        pytest.fail("Live deployment does not use TRACE_PREPOPULATION_SOURCE_IMAGE")
     state.update(_effective_backend_secret(core_api, apps_api))
     state["database_pod"] = _wait_for_database_pod(core_api)
 
     revision = _query_revision(core_api, state)
-    if revision != PREDECESSOR_SCHEMA_REVISION:
+    if revision != expected_revision:
         pytest.fail(
-            f"Deployment is not at the predecessor revision {PREDECESSOR_SCHEMA_REVISION!r} "
-            f"required by the prepopulation command (found {revision!r})"
+            f"Deployment is not at the expected source revision {expected_revision!r} "
+            f"(found {revision!r})"
         )
     state["revision_before"] = revision
     state["trace_info_columns_before"] = {

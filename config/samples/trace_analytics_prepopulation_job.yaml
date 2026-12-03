@@ -57,29 +57,32 @@ spec:
             sizeLimit: 256Mi
       containers:
         - name: mlflow-prepopulate-trace-analytics
-          # Use an MLflow image that contains the prepopulation command
-          # (the MLflow line currently deployed by the operator). Pin by digest
-          # for reproducibility; see mlflow_v1_mlflow_digest.yaml for how to
-          # resolve digests. The Job image may be newer than the live server
-          # image: the Job only runs the database command, while the live
-          # server must stay untouched at the predecessor schema.
-          # This default is the OpenDataHub channel image; no release
-          # mechanism rewrites it per channel. On OpenShift AI, read the
-          # digest-pinned registry.redhat.io/rhoai/odh-mlflow-rhel9 image
-          # from the live Deployment instead (runbook prerequisite 2).
+          # The default is the OpenDataHub channel image. On OpenShift AI,
+          # replace it with the MLflow image digest from the exact next
+          # supported target bundle, and use the Job only for a validated
+          # hop. Do not use the live source Deployment's image (runbook
+          # prerequisite 2).
           image: quay.io/opendatahub/mlflow:odh-stable
           imagePullPolicy: IfNotPresent
-          # The `mlflow` CLI reads the database URL from MLFLOW_TRACKING_URI,
-          # keeping credentials out of process arguments and shell history.
-          # No positional URL is passed on purpose.
-          command: ["mlflow"]
+          # Patch the required current alembic revision to be the expected
+          # latest revision in RHOAI 3.5's mlflow.
+          command: ["python3.12", "-c"]
           args:
-            - db
-            - prepopulate-trace-analytics
-            # Rows committed per transaction; bounded 1-250 to stay below
-            # supported-database parameter limits.
-            - --batch-size
-            - "250"
+            - |
+              import mlflow.store.db.trace_analytics_prepopulation as prepopulation
+              from mlflow.db import commands
+
+              # Fail before database writes if the image's implementation has changed.
+              if prepopulation.PREPOPULATION_SCHEMA_REVISION != "b7e2c1a4d9f3":
+                  raise SystemExit("Unexpected prepopulation revision; review wrapper")
+
+              # Change the expected revision only in this Python process.
+              prepopulation.PREPOPULATION_SCHEMA_REVISION = "a8b9c0d1e2f3"
+
+              commands.main(
+                  args=["prepopulate-trace-analytics", "--batch-size", "250"],
+                  prog_name="mlflow db",
+              )
           env:
             # Primary backend store URI, sourced from the same Secret the live
             # MLflow Deployment's effective MLFLOW_BACKEND_STORE_URI entry

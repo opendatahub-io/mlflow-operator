@@ -121,7 +121,9 @@ for name in \
   AWS_DEFAULT_REGION \
   MLFLOW_TEST_SUPPORTED_VERSION \
   upgrade_test_workspace \
-  TRACE_PREPOPULATION_IMAGE; do
+  TRACE_PREPOPULATION_IMAGE \
+  TRACE_PREPOPULATION_SOURCE_REVISION \
+  TRACE_PREPOPULATION_SOURCE_IMAGE; do
   if [[ -v "$name" ]]; then
     docker_args+=(-e "$name=${!name}")
   fi

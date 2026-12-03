@@ -149,6 +149,10 @@ Other:
                         (-m trace_analytics_prepopulation); a plain pytest run
                         never executes it, and a missing command in the image
                         fails the enabled test instead of silently skipping it.
+  TRACE_PREPOPULATION_SOURCE_REVISION
+                        Expected single Alembic head of the live source fixture.
+  TRACE_PREPOPULATION_SOURCE_IMAGE
+                        Optional expected image of the live source Deployment.
   workspaces            Comma-separated workspace namespace list (default: two random names)
   trace_rollups_enabled Exported automatically (true) for S3-compatible suites that
                         deploy MLflow and PostgreSQL through this harness. File/SQLite
