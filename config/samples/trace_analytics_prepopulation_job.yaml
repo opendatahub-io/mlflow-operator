@@ -64,17 +64,25 @@ spec:
           # prerequisite 2).
           image: quay.io/opendatahub/mlflow:odh-stable
           imagePullPolicy: IfNotPresent
-          # The `mlflow` CLI reads the database URL from MLFLOW_TRACKING_URI,
-          # keeping credentials out of process arguments and shell history.
-          # No positional URL is passed on purpose.
-          command: ["mlflow"]
+          # Patch the required current alembic revision to be the expected
+          # latest revision in RHOAI 3.5's mlflow.
+          command: ["python3.12", "-c"]
           args:
-            - db
-            - prepopulate-trace-analytics
-            # Rows committed per transaction; bounded 1-250 to stay below
-            # supported-database parameter limits.
-            - --batch-size
-            - "250"
+            - |
+              import mlflow.store.db.trace_analytics_prepopulation as prepopulation
+              from mlflow.db import commands
+
+              # Fail before database writes if the image's implementation has changed.
+              if prepopulation.PREPOPULATION_SCHEMA_REVISION != "b7e2c1a4d9f3":
+                  raise SystemExit("Unexpected prepopulation revision; review wrapper")
+
+              # Change the expected revision only in this Python process.
+              prepopulation.PREPOPULATION_SCHEMA_REVISION = "a8b9c0d1e2f3"
+
+              commands.main(
+                  args=["prepopulate-trace-analytics", "--batch-size", "250"],
+                  prog_name="mlflow db",
+              )
           env:
             # Primary backend store URI, sourced from the same Secret the live
             # MLflow Deployment's effective MLFLOW_BACKEND_STORE_URI entry

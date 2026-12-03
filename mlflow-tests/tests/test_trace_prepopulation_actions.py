@@ -854,8 +854,12 @@ def test_built_job_follows_the_sample_manifest(monkeypatch: pytest.MonkeyPatch) 
     assert container.resources.limits == {"cpu": "1", "memory": "1Gi"}
     # Per-run overrides.
     assert container.image == "job-image:ci"
-    assert container.args[-2:] == ["--batch-size", "2"]
-    assert container.command == ["mlflow"]
+    # The sample wraps the command in an inline Python script that widens the
+    # enforced source revision; the builder sets the batch size inside it.
+    assert container.command == ["python3.12", "-c"]
+    assert len(container.args) == 1
+    assert '"--batch-size", "2"' in container.args[0]
+    assert 'PREPOPULATION_SCHEMA_REVISION = "a8b9c0d1e2f3"' in container.args[0]
     env_by_name = {entry.name: entry for entry in container.env}
     assert (
         env_by_name["MLFLOW_TRACKING_URI"].value_from.secret_key_ref.name

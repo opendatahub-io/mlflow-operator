@@ -610,11 +610,23 @@ def _build_prepopulate_job(
         container["volumeMounts"].extend(ca_bundle["volumeMounts"])
         container["env"].extend(ca_bundle["env"])
     args = container["args"]
-    try:
-        batch_size_index = args.index("--batch-size")
-    except ValueError:
-        pytest.fail("Sample prepopulation Job args do not carry --batch-size")
-    args[batch_size_index + 1] = state["batch_size"]
+    if len(args) == 1 and isinstance(args[0], str):
+        # The sample wraps the command in an inline Python script; set the
+        # batch size inside the script string.
+        script, replacements = re.subn(
+            r'"--batch-size", "\d+"',
+            f'"--batch-size", "{state["batch_size"]}"',
+            args[0],
+        )
+        if replacements != 1:
+            pytest.fail("Sample prepopulation Job script does not carry --batch-size")
+        args[0] = script
+    else:
+        try:
+            batch_size_index = args.index("--batch-size")
+        except ValueError:
+            pytest.fail("Sample prepopulation Job args do not carry --batch-size")
+        args[batch_size_index + 1] = state["batch_size"]
 
     return client.ApiClient().deserialize(
         _JsonObjectPayload(json.dumps(sample)), "V1Job"
