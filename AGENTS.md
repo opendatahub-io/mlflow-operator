@@ -544,6 +544,7 @@ Validates sample CRs on every PR:
 - `trace-analytics-prepopulation.yml` - On-demand and opt-in weekly Kind component test. Pins the RHOAI 3.5.4 MLflow source operand and verifies prepopulation and upgrade with a separately selected RHOAI 3.6 candidate.
 - `test-e2e.yml` - Runs end-to-end tests
 - `verify-kustomize.yml` - Validates kustomize overlays
+- `kube-linter.yml` - Tier 1 static manifest validation as a per-profile CI matrix (`make lint-manifests/<profile>`): the registry `hack/lint-manifests.mk` defines one target per deployment context — the operator kustomize roots (base, odh, rhoai) rendered with the pinned Kustomize and the `charts/mlflow` operand chart rendered with pinned Helm 4 using the value sets from `test/scripts/verify-manifests.sh` — and each target calls the generic single-profile engine `hack/lint-manifests.sh` (render streams straight into pinned kube-linter per `.kube-linter.yaml`; check exclusions carry inline evidence and a one-line re-arm path). The CI matrix is discovered from the registry (`make print-lint-profiles`), so adding a profile needs no workflow change. Selected-check findings fail CI (per-profile advisory is possible via a target-specific `KUBE_LINTER_FAIL_ON_FINDINGS = false`), and each profile's SARIF report uploads to Code Scanning under its own category
 
 **When modifying workflows:**
 - Follow existing patterns and naming conventions
