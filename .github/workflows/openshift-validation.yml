@@ -1,0 +1,203 @@
+name: OpenShift Validation Evidence
+
+# Manual, environment-protected evidence run. This is intentionally separate
+# from the required PR summary: Kind cannot prove OpenShift service-CA/TLS.
+#
+# Only the default branch may run this job. The `openshift-validation`
+# environment must also enforce a default-branch deployment policy and a required
+# reviewer; those repository settings are the protection that applies even when a
+# workflow_dispatch run selects a branch version of this file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact 40-character source commit to validate
+        required: true
+        type: string
+      source_repository:
+        description: Repository containing source_sha (fork URL is allowed)
+        required: true
+        default: https://github.com/opendatahub-io/mlflow-operator.git
+        type: string
+      operator_image:
+        description: Candidate operator image pinned by @sha256 digest
+        required: true
+        type: string
+      tests_image:
+        description: Konflux tests image pinned by @sha256 digest
+        required: true
+        type: string
+      mlflow_image:
+        description: Intended MLflow image pinned by @sha256 digest
+        required: true
+        type: string
+      expected_api_server:
+        description: Exact `oc whoami --show-server` value for the disposable cluster
+        required: true
+        type: string
+      storage_class:
+        description: Optional StorageClass for the MLflow PVC
+        required: false
+        default: ''
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: openshift-validation-evidence
+  cancel-in-progress: false
+
+jobs:
+  evidence:
+    name: OpenShift Service CA and MLflow Handoff
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: openshift-validation
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted validation code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install OpenShift tools
+        uses: redhat-actions/openshift-tools-installer@bf1d8fd8fa963cff1d33688473e51f948748991e # v3.3
+        with:
+          oc: stable
+          kustomize: 5.7.1
+
+      - name: Validate fixed inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          OPERATOR_IMAGE: ${{ inputs.operator_image }}
+          TESTS_IMAGE: ${{ inputs.tests_image }}
+          MLFLOW_IMAGE: ${{ inputs.mlflow_image }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "source_sha must be 40 lowercase hex characters" >&2
+            exit 1
+          }
+          [[ "$SOURCE_REPOSITORY" =~ ^https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*(\.git)?$ ]] || {
+            echo "source_repository must be a GitHub HTTPS repository URL" >&2
+            exit 1
+          }
+
+          validate_image() {
+            local name="$1" value="$2" pattern="$3"
+            [[ "$value" =~ $pattern ]] || {
+              echo "$name must use its fixed Quay repository and a lowercase sha256 digest" >&2
+              exit 1
+            }
+          }
+
+          validate_image operator_image "$OPERATOR_IMAGE" \
+            '^quay\.io/opendatahub/mlflow-operator@sha256:[0-9a-f]{64}$'
+          validate_image tests_image "$TESTS_IMAGE" \
+            '^quay\.io/opendatahub/mlflow-tests@sha256:[0-9a-f]{64}$'
+          validate_image mlflow_image "$MLFLOW_IMAGE" \
+            '^quay\.io/opendatahub/mlflow@sha256:[0-9a-f]{64}$'
+
+      - name: Install manifest parser
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/evidence-venv"
+          "$RUNNER_TEMP/evidence-venv/bin/pip" install --disable-pip-version-check \
+            "pyyaml==6.0.3"
+          echo "$RUNNER_TEMP/evidence-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch only the candidate manifest tree
+        id: manifests
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+        run: |
+          set -euo pipefail
+          git remote add -- candidate "$SOURCE_REPOSITORY"
+          git fetch --no-tags --depth=1 candidate "$SOURCE_SHA"
+          resolved="$(git rev-parse FETCH_HEAD)"
+          if [ "$resolved" != "$SOURCE_SHA" ]; then
+            echo "Fetched $resolved, expected $SOURCE_SHA" >&2
+            exit 1
+          fi
+          tree_sha="$(git rev-parse "$SOURCE_SHA:config")"
+          mkdir -p "$RUNNER_TEMP/source"
+          git archive --format=tar "$SOURCE_SHA" config | tar -xf - -C "$RUNNER_TEMP/source"
+          test -d "$RUNNER_TEMP/source/config/overlays/openshift"
+          echo "tree_sha=$tree_sha" >> "$GITHUB_OUTPUT"
+          echo "Fetched config tree $tree_sha from $SOURCE_SHA"
+
+      - name: Install disposable-cluster kubeconfig
+        env:
+          OPENSHIFT_KUBECONFIG: ${{ secrets.OPENSHIFT_KUBECONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OPENSHIFT_KUBECONFIG" ]; then
+            echo "The openshift-validation environment must provide OPENSHIFT_KUBECONFIG" >&2
+            exit 1
+          fi
+          kubeconfig="$RUNNER_TEMP/kubeconfig"
+          printf '%s\n' "$OPENSHIFT_KUBECONFIG" > "$kubeconfig"
+          chmod 600 "$kubeconfig"
+          echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
+          oc whoami --show-server
+
+      - name: Validate OpenShift service CA and MLflow handoff
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          OPERATOR_IMAGE: ${{ inputs.operator_image }}
+          TESTS_IMAGE: ${{ inputs.tests_image }}
+          MLFLOW_IMAGE: ${{ inputs.mlflow_image }}
+          EXPECTED_API_SERVER: ${{ inputs.expected_api_server }}
+          STORAGE_CLASS: ${{ inputs.storage_class }}
+          SOURCE_TREE_SHA: ${{ steps.manifests.outputs.tree_sha }}
+        run: |
+          set -euo pipefail
+          args=(
+            --source-sha "$SOURCE_SHA"
+            --source-tree-sha "$SOURCE_TREE_SHA"
+            --manifests-dir "$RUNNER_TEMP/source"
+            --operator-image "$OPERATOR_IMAGE"
+            --tests-image "$TESTS_IMAGE"
+            --mlflow-image "$MLFLOW_IMAGE"
+            --expected-api-server "$EXPECTED_API_SERVER"
+            --namespace "mlflow-pr-${SOURCE_SHA:0:12}-${GITHUB_RUN_ID}"
+            --evidence-file "$RUNNER_TEMP/openshift-evidence.json"
+          )
+          if [ -n "$STORAGE_CLASS" ]; then
+            args+=(--storage-class "$STORAGE_CLASS")
+          fi
+          scripts/validate-openshift.sh "${args[@]}"
+
+      - name: Upload OpenShift evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openshift-evidence
+          path: ${{ runner.temp }}/openshift-evidence.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Publish evidence to the job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/openshift-evidence.json"
+          if [ -f "$evidence" ]; then
+            {
+              echo '## OpenShift Validation Evidence'
+              echo ''
+              echo '```json'
+              cat "$evidence"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'OpenShift evidence was not produced. See the validation job log.' >> "$GITHUB_STEP_SUMMARY"
+          fi
