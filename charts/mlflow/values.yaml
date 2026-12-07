@@ -61,6 +61,10 @@ startupProbe:
   periodSeconds: 10
   failureThreshold: 18
 
+# Timeout for the tracking server's liveness check.
+livenessProbe:
+  timeoutSeconds: 1
+
 # Resources for MLflow container
 resources:
   requests:
