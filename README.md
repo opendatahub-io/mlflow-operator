@@ -205,6 +205,19 @@ The operator requires two levels of RBAC permissions:
 
 See the manifest files for detailed per-resource documentation.
 
+### Tracking server liveness probe
+
+Set `spec.livenessProbe.timeoutSeconds` to change how long Kubernetes waits
+for the tracking server's liveness response. The default and minimum are
+both one second. Standalone Helm installs use `livenessProbe.timeoutSeconds`
+in their values.
+
+```yaml
+spec:
+  livenessProbe:
+    timeoutSeconds: 5
+```
+
 ### Startup probe
 
 The tracking server and optional dedicated artifact server allow approximately

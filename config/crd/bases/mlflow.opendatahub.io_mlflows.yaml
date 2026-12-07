@@ -1520,6 +1520,17 @@ spec:
                     - Never
                     type: string
                 type: object
+              livenessProbe:
+                description: LivenessProbe configures the tracking server's liveness
+                  timeout.
+                properties:
+                  timeoutSeconds:
+                    default: 1
+                    description: TimeoutSeconds is the timeout for each liveness check.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               migration:
                 default:
                   mode: Automatic
