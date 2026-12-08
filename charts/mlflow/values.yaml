@@ -65,6 +65,10 @@ startupProbe:
 livenessProbe:
   timeoutSeconds: 1
 
+# Timeout for the tracking server's readiness check.
+readinessProbe:
+  timeoutSeconds: 1
+
 # Resources for MLflow container
 resources:
   requests:

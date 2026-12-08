@@ -106,15 +106,33 @@ func TestRenderChartStartupProbe(t *testing.T) {
 	}
 }
 
-func TestRenderChartTrackingLivenessTimeout(t *testing.T) {
+func TestRenderChartTrackingProbeTimeouts(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		probe *mlflowv1.LivenessProbeSpec
-		want  int32
+		name          string
+		liveness      *mlflowv1.LivenessProbeSpec
+		readiness     *mlflowv1.ReadinessProbeSpec
+		wantLiveness  int32
+		wantReadiness int32
 	}{
-		{name: "omitted", want: 1},
-		{name: "empty", probe: &mlflowv1.LivenessProbeSpec{}, want: 1},
-		{name: "override", probe: &mlflowv1.LivenessProbeSpec{TimeoutSeconds: ptr(int32(5))}, want: 5},
+		{name: "omitted", wantLiveness: 1, wantReadiness: 1},
+		{
+			name: "empty", liveness: &mlflowv1.LivenessProbeSpec{}, readiness: &mlflowv1.ReadinessProbeSpec{},
+			wantLiveness: 1, wantReadiness: 1,
+		},
+		{
+			name: "liveness override", liveness: &mlflowv1.LivenessProbeSpec{TimeoutSeconds: ptr(int32(15))},
+			wantLiveness: 15, wantReadiness: 1,
+		},
+		{
+			name: "readiness override", readiness: &mlflowv1.ReadinessProbeSpec{TimeoutSeconds: ptr(int32(5))},
+			wantLiveness: 1, wantReadiness: 5,
+		},
+		{
+			name:         "both overrides",
+			liveness:     &mlflowv1.LivenessProbeSpec{TimeoutSeconds: ptr(int32(15))},
+			readiness:    &mlflowv1.ReadinessProbeSpec{TimeoutSeconds: ptr(int32(5))},
+			wantLiveness: 15, wantReadiness: 5,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			instance := &mlflowv1.MLflow{
@@ -123,7 +141,8 @@ func TestRenderChartTrackingLivenessTimeout(t *testing.T) {
 					BackendStoreURI:      ptr("postgresql://db.example.com/mlflow"),
 					ArtifactsDestination: ptr("s3://bucket/artifacts"),
 					ArtifactsServer:      &mlflowv1.ArtifactsServerSpec{Enabled: true},
-					LivenessProbe:        tc.probe,
+					LivenessProbe:        tc.liveness,
+					ReadinessProbe:       tc.readiness,
 				},
 			}
 			objects, err := NewHelmRenderer("../../charts/mlflow").RenderChart(
@@ -136,22 +155,23 @@ func TestRenderChartTrackingLivenessTimeout(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, target := range []struct {
-				name    string
-				timeout int32
+				name      string
+				liveness  int32
+				readiness int32
 			}{
-				{name: ResourceName, timeout: tc.want},
-				{name: ArtifactsResourceName, timeout: 1},
+				{name: ResourceName, liveness: tc.wantLiveness, readiness: tc.wantReadiness},
+				{name: ArtifactsResourceName, liveness: 1, readiness: 1},
 			} {
 				deployment, err := renderedDeployment(objects, target.name, "test-ns")
 				if err != nil {
 					t.Fatal(err)
 				}
 				container := deployment.Spec.Template.Spec.Containers[0]
-				if probe := container.LivenessProbe; probe == nil || probe.TimeoutSeconds != target.timeout {
-					t.Errorf("%s liveness probe = %+v, want timeout %d", target.name, probe, target.timeout)
+				if probe := container.LivenessProbe; probe == nil || probe.TimeoutSeconds != target.liveness {
+					t.Errorf("%s liveness probe = %+v, want timeout %d", target.name, probe, target.liveness)
 				}
-				if probe := container.ReadinessProbe; probe == nil || probe.TimeoutSeconds != 1 {
-					t.Errorf("%s readiness probe = %+v, want timeout 1", target.name, probe)
+				if probe := container.ReadinessProbe; probe == nil || probe.TimeoutSeconds != target.readiness {
+					t.Errorf("%s readiness probe = %+v, want timeout %d", target.name, probe, target.readiness)
 				}
 			}
 		})

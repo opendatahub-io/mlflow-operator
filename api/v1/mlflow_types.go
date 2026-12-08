@@ -63,6 +63,15 @@ type LivenessProbeSpec struct {
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
 }
 
+// ReadinessProbeSpec configures the tracking server's readiness probe.
+type ReadinessProbeSpec struct {
+	// TimeoutSeconds is the timeout for each readiness check.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
+}
+
 // MLflowSpec defines the desired state of MLflow
 // +kubebuilder:validation:XValidation:rule="has(self.defaultArtifactRoot) || (has(self.serveArtifacts) && self.serveArtifacts) || (has(self.artifactsServer) && self.artifactsServer.enabled)",message="defaultArtifactRoot must be set when neither serveArtifacts nor artifactsServer is enabled"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultArtifactRoot) || !self.defaultArtifactRoot.startsWith('file://') || (has(self.serveArtifacts) && self.serveArtifacts) || (has(self.artifactsServer) && self.artifactsServer.enabled)",message="serveArtifacts or artifactsServer must be enabled when defaultArtifactRoot uses file-based storage (file:// prefix)"
@@ -131,6 +140,10 @@ type MLflowSpec struct {
 	// LivenessProbe configures the tracking server's liveness timeout.
 	// +optional
 	LivenessProbe *LivenessProbeSpec `json:"livenessProbe,omitempty"`
+
+	// ReadinessProbe configures the tracking server's readiness timeout.
+	// +optional
+	ReadinessProbe *ReadinessProbeSpec `json:"readinessProbe,omitempty"`
 
 	// Resources specifies the compute resources for the MLflow container
 	// +optional
