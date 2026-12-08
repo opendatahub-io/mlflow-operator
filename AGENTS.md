@@ -184,6 +184,10 @@ failures at 10-second intervals (approximately 180 seconds); the HTTPS server-in
 endpoint and success threshold remain fixed. Keep these defaults aligned with
 the CRD markers. Migration Jobs must continue to clear all three probes.
 
+The tracking server's readiness timeout is exposed as
+`spec.readinessProbe.timeoutSeconds` and the chart's `readinessProbe.timeoutSeconds`.
+Both default to one second.
+
 ### Customizing Values
 
 The MLflow CR spec fields map directly to Helm chart values. See example configurations:
@@ -407,6 +411,7 @@ The `config/samples/` directory contains example MLflow custom resource configur
 4. **mlflow_v1_mlflow_remote_storage.yaml** - Remote storage with garbage collection
    - PostgreSQL primary/read-replica routing for metadata
    - Configurable startup probe for slow external-database initialization
+   - Commented readiness timeout override for the tracking server
    - S3 for artifacts
    - No PVC required (fully remote)
    - Multi-replica deployment

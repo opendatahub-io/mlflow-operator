@@ -218,6 +218,19 @@ spec:
     timeoutSeconds: 5
 ```
 
+### Tracking server readiness probe
+
+Set `spec.readinessProbe.timeoutSeconds` to change how long Kubernetes waits
+for each tracking server readiness check. The default and minimum are both one
+second. Standalone Helm installs use `readinessProbe.timeoutSeconds` in their
+values.
+
+```yaml
+spec:
+  readinessProbe:
+    timeoutSeconds: 5
+```
+
 ### Startup probe
 
 The tracking server and optional dedicated artifact server allow approximately

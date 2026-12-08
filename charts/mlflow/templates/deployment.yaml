@@ -279,7 +279,7 @@ spec:
               port: https
               scheme: HTTPS
             initialDelaySeconds: 5
-            timeoutSeconds: 1
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
             periodSeconds: 5
             successThreshold: 1
             failureThreshold: 3
