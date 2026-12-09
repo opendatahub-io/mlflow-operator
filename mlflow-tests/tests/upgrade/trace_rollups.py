@@ -203,6 +203,22 @@ def _await_scheduled_rollup(state: dict) -> str:
         if schedule_changed:
             _set_rollup_schedule(None)
 
+            @wait_until(
+                description=f"{cronjob.metadata.name} to restore schedule {DEFAULT_SCHEDULE}",
+                timeout=180,
+                interval=2,
+                until=lambda timing: timing == DEFAULT_SCHEDULE,
+                retry_rules=KUBERNETES_TRANSIENT_RETRY_RULES,
+            )
+            def read_restored_schedule() -> tuple[str, str | None]:
+                live = _read_rollup_cronjob(batch, namespace)
+                assert live.metadata.uid == cronjob.metadata.uid, (
+                    "Rollup CronJob was replaced while restoring the default schedule"
+                )
+                return _rollup_schedule(live)
+
+            read_restored_schedule()
+
 
 def _snapshot(connection, experiment_id: str) -> list[dict]:
     with connection.cursor(cursor_factory=RealDictCursor) as cursor:
