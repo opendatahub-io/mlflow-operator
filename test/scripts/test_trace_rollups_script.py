@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from mlflow.store.tracking.utils.sql_trace_rollups import ROLLUP_ELIGIBILITY_LAG_MS
+
 
 SCRIPT = Path(__file__).resolve().parents[2] / "charts/mlflow/scripts/trace_rollups.py"
 FLAG = "MLFLOW_SQL_TRACE_ROLLUPS_ENABLED"
@@ -24,7 +26,7 @@ class TraceRollupsScriptTest(unittest.TestCase):
                     "MLFLOW_TRACE_ROLLUPS_MAX_WORKERS": "0",
                 }),
                 patch("mlflow.store.db.utils.create_sqlalchemy_engine_with_retry") as create_engine,
-                patch("mlflow.tracing.trace_rollup_service.run_sql_trace_rollup_scheduler") as scheduler,
+                patch("mlflow.store.db.trace_rollups.run_sql_trace_rollups") as scheduler,
             ):
                 with self.assertRaises(SystemExit) as exit_info:
                     runpy.run_path(str(SCRIPT), run_name="__main__")
@@ -53,22 +55,33 @@ class TraceRollupsScriptTest(unittest.TestCase):
                         "MLFLOW_TRACE_ROLLUPS_MAX_WORKERS": "1",
                     }),
                     patch("mlflow.store.db.utils.create_sqlalchemy_engine_with_retry") as create_engine,
-                    patch("mlflow.tracing.trace_rollup_service.run_sql_trace_rollup_scheduler") as scheduler,
+                    patch("mlflow.store.db.trace_rollups.sql_trace_rollup_rows_exist", return_value=True),
+                    patch("mlflow.store.db.trace_rollups.run_sql_trace_rollups") as scheduler,
+                    patch("time.time_ns", return_value=1_800_000_000_000_000_000),
+                    self.assertLogs(level="INFO") as logs,
                 ):
                     if value is None:
                         os.environ.pop(FLAG, None)
                     else:
                         os.environ[FLAG] = value
                     scheduler.return_value = SimpleNamespace(
-                        **{family: SimpleNamespace(failed=0)
+                        **{family: SimpleNamespace(built=1, emptied=0, deferred=0, failed=0, skipped_cap=0)
                            for family in ("trace_metric", "span_cost", "assessment")}
                     )
                     runpy.run_path(str(SCRIPT), run_name="__main__")
                     self.assertEqual(os.environ[FLAG], value or "true")
                     self.assertEqual(os.environ["MLFLOW_READ_REPLICA_BACKEND_STORE_URI"], "")
                     create_engine.assert_called_once_with(uri)
-                    scheduler.assert_called_once()
-                    self.assertIs(scheduler.call_args.args[0].engine, create_engine.return_value)
+                    scheduler.assert_called_once_with(
+                        create_engine.return_value, now_ms=1_800_000_000_000,
+                        max_partitions_per_run=1, max_workers=1,
+                    )
+                    cutoff_ms = 1_800_000_000_000 - ROLLUP_ELIGIBILITY_LAG_MS
+                    self.assertIn(f"INFO:root:SQL trace rollup cutoff_ms={cutoff_ms}", logs.output)
+                    self.assertIn(
+                        "INFO:root:SQL trace rollup maintenance trace_metric: "
+                        "built=1, emptied=0, deferred=0, failed=0, skipped_cap=0", logs.output,
+                    )
                     connection = create_engine.return_value.connect.return_value
                     self.assertEqual(connection.execution_options.call_args.kwargs, {"isolation_level": "AUTOCOMMIT"})
                     self.assertEqual(connection.execute.call_args_list[0].args[0].text, acquire_sql)

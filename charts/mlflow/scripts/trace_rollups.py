@@ -2,7 +2,6 @@
 import logging
 import os
 import time
-from types import SimpleNamespace
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -20,13 +19,14 @@ if dialect not in {"postgresql", "mysql"}:
 # through a read replica. The rendered default can be explicitly overridden.
 os.environ.setdefault("MLFLOW_SQL_TRACE_ROLLUPS_ENABLED", "true")
 os.environ["MLFLOW_READ_REPLICA_BACKEND_STORE_URI"] = ""
-from mlflow.store.db.utils import create_sqlalchemy_engine_with_retry
-from mlflow.tracing.trace_rollup_service import run_sql_trace_rollup_scheduler
 from mlflow.environment_variables import (
     MLFLOW_SQL_TRACE_ROLLUPS_ENABLED,
     MLFLOW_TRACE_ROLLUPS_MAX_PARTITIONS_PER_RUN,
     MLFLOW_TRACE_ROLLUPS_MAX_WORKERS,
 )
+from mlflow.store.db.trace_rollups import run_sql_trace_rollups, sql_trace_rollup_rows_exist
+from mlflow.store.db.utils import create_sqlalchemy_engine_with_retry
+from mlflow.store.tracking.utils.sql_trace_rollups import ROLLUP_ELIGIBILITY_LAG_MS
 
 if not MLFLOW_SQL_TRACE_ROLLUPS_ENABLED.get():
     logging.info("Skipping maintenance because SQL trace rollups are explicitly disabled")
@@ -55,10 +55,28 @@ try:
         time.sleep(5)
     lock_acquired = True
 
-    stats = run_sql_trace_rollup_scheduler(SimpleNamespace(engine=engine))
-    if stats is None:
-        raise RuntimeError("SQL trace rollup maintenance unexpectedly skipped")
-    if any(getattr(stats, family).failed for family in ("trace_metric", "span_cost", "assessment")):
+    if not sql_trace_rollup_rows_exist(engine):
+        logging.info(
+            "Starting SQL trace rollup bootstrap for historical data. This may take multiple "
+            "scheduled maintenance runs depending on the amount of existing data and "
+            "MLFLOW_TRACE_ROLLUPS_MAX_PARTITIONS_PER_RUN."
+        )
+    now_ms = time.time_ns() // 1_000_000
+    logging.info("SQL trace rollup cutoff_ms=%d", now_ms - ROLLUP_ELIGIBILITY_LAG_MS)
+    stats = run_sql_trace_rollups(
+        engine,
+        now_ms=now_ms,
+        max_partitions_per_run=MLFLOW_TRACE_ROLLUPS_MAX_PARTITIONS_PER_RUN.get(),
+        max_workers=MLFLOW_TRACE_ROLLUPS_MAX_WORKERS.get(),
+    )
+    families = ("trace_metric", "span_cost", "assessment")
+    for family in families:
+        result = getattr(stats, family)
+        logging.info(
+            "SQL trace rollup maintenance %s: built=%d, emptied=%d, deferred=%d, failed=%d, skipped_cap=%d",
+            family, result.built, result.emptied, result.deferred, result.failed, result.skipped_cap,
+        )
+    if any(getattr(stats, family).failed for family in families):
         raise RuntimeError("SQL trace rollup maintenance reported failed partitions")
 finally:
     try:

@@ -246,6 +246,32 @@ Set one or both metadata stores to `postgres`, then configure `DB_HOST`, `DB_POR
 BACKEND_STORE=postgres REGISTRY_STORE=postgres DB_HOST=... DB_PASSWORD=... bash images/test-run.sh
 ```
 
+### Trace rollup upgrade on OpenShift
+
+Set `OPENSHIFT_TRACE_ROLLUP_UPGRADE=true` and use the same
+`upgrade_test_workspace` for both phases. Choose a fresh workspace name if either
+the primary or isolation namespace belongs to another workload.
+The pre-upgrade phase publishes the rollup dataset and source version together
+in the workspace's `mlflow-upgrade-test-version` ConfigMap.
+
+For MLflow 3.17+ sources, run the observer from `mlflow-tests/` after pre-upgrade
+passes. Use the same cluster and pass your workload namespace and test workspace.
+
+```bash
+uv run python -m tests.upgrade.watch_rollup_migration \
+  --namespace redhat-ods-applications \
+  --workspace mlflow-upgrade-test-workspace
+```
+
+Start the upgrade when the observer prints `Ready to monitor`. Run post-upgrade
+after the upgrade and observer succeed. For 3.14 → 3.17, skip the observer.
+The observer can verify short migrations when the target operator records the
+suspended CronJob UID on the migration Job. For older target operators, the
+observer needs a live sample while the migration Job is active.
+
+If aging validation fails, rerun it on the same deployment and workspace to reuse
+its checkpoint.
+
 ### Trace rollup smoke
 
 The live `TestTraceRollups` smoke runs on S3-compatible suites that deploy both

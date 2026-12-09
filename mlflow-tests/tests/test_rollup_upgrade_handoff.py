@@ -1,0 +1,220 @@
+"""Regression coverage for publishing the trace-rollup upgrade handoff."""
+
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from kubernetes import client
+from kubernetes.client.exceptions import ApiException
+
+from tests.constants.config import Config
+from tests.upgrade import trace_rollups, utils, watch_rollup_migration
+
+
+@pytest.fixture(scope="module", autouse=True)
+def create_experiments_and_runs() -> dict:
+    """Skip the integration bootstrap for these handoff tests."""
+    return {}
+
+
+@pytest.mark.parametrize("existing_selector", [False, True])
+def test_rollup_seed_publishes_dataset_with_version(monkeypatch, existing_selector):
+    core = Mock()
+    monkeypatch.setattr(utils.ClientManager, "create_k8s_client", lambda: (core, None))
+    # A 503 after the patch was applied must be safe to retry.
+    if existing_selector:
+        core.create_namespaced_config_map.side_effect = ApiException(status=409)
+        core.patch_namespaced_config_map.side_effect = [ApiException(status=503), None]
+    context = SimpleNamespace(upgrade_observed_state={})
+    dataset = {"source_version": "3.17", "schedule_isolation": {"cronjob_uid": "rollups"}}
+
+    trace_rollups._write_handoff(context, dataset)
+
+    expected = {
+        Config.UPGRADE_VERSION_CONFIGMAP_KEY: "3.17",
+        trace_rollups.ROLLUP_DATASET_KEY: json.dumps(dataset),
+        trace_rollups.MIGRATION_OBSERVATION_KEY: "",
+    }
+    for attempt in core.create_namespaced_config_map.call_args_list:
+        assert attempt.kwargs["body"].metadata.name == Config.UPGRADE_VERSION_CONFIGMAP_NAME
+        assert attempt.kwargs["body"].data == expected
+    if existing_selector:
+        assert core.patch_namespaced_config_map.call_count == 2
+        for attempt in core.patch_namespaced_config_map.call_args_list:
+            assert attempt.kwargs["name"] == Config.UPGRADE_VERSION_CONFIGMAP_NAME
+            assert attempt.kwargs["body"] == {"data": expected}
+    else:
+        core.patch_namespaced_config_map.assert_not_called()
+    assert context.upgrade_observed_state["pre_upgrade_version"] == "3.17"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_rollup_reader_accepts_completed_handoffs(legacy):
+    core = Mock()
+    dataset = {"source_version": "3.17"}
+    selector = client.V1ConfigMap(data={Config.UPGRADE_VERSION_CONFIGMAP_KEY: "3.17"})
+    if legacy:
+        handoff = client.V1ConfigMap(data={trace_rollups.ROLLUP_DATASET_KEY: json.dumps(dataset)})
+        core.read_namespaced_config_map.side_effect = [selector, handoff]
+    else:
+        selector.data[trace_rollups.ROLLUP_DATASET_KEY] = json.dumps(dataset)
+        handoff = selector
+        core.read_namespaced_config_map.return_value = handoff
+
+    assert trace_rollups.read_rollup_handoff(core, "workspace") == (handoff, dataset)
+
+
+def test_rollup_reader_does_not_accept_an_orphaned_legacy_dataset():
+    core = Mock()
+    core.read_namespaced_config_map.side_effect = [
+        ApiException(status=404),
+        client.V1ConfigMap(data={trace_rollups.ROLLUP_DATASET_KEY: '{"source_version": "3.17"}'}),
+    ]
+
+    assert trace_rollups.read_rollup_handoff(core, "workspace") is None
+    assert core.read_namespaced_config_map.call_count == 1
+
+
+def test_rollup_reader_rejects_a_legacy_dataset_from_a_different_source():
+    core = Mock()
+    core.read_namespaced_config_map.side_effect = [
+        client.V1ConfigMap(data={Config.UPGRADE_VERSION_CONFIGMAP_KEY: "3.17"}),
+        client.V1ConfigMap(data={trace_rollups.ROLLUP_DATASET_KEY: '{"source_version": "3.14"}'}),
+    ]
+
+    with pytest.raises(AssertionError, match="Rollup dataset source 3.14 does not match recorded source 3.17"):
+        trace_rollups.read_rollup_handoff(core, "workspace")
+
+
+def test_observer_adds_evidence_to_the_published_configmap(monkeypatch):
+    core = Mock()
+    core.read_namespaced_config_map.return_value = client.V1ConfigMap(
+        metadata=client.V1ObjectMeta(name=Config.UPGRADE_VERSION_CONFIGMAP_NAME, resource_version="123"),
+        data={
+            Config.UPGRADE_VERSION_CONFIGMAP_KEY: "3.17",
+            trace_rollups.ROLLUP_DATASET_KEY: json.dumps({
+                "source_version": "3.17", "schedule_isolation": {"cronjob_uid": "rollups"},
+            }),
+            trace_rollups.MIGRATION_OBSERVATION_KEY: "",
+        },
+    )
+    custom = Mock()
+    custom.get_cluster_custom_object.return_value = {"metadata": {"uid": "mlflow-uid"}}
+    observation = {"cronjob_uid": "rollups", "migration_job_uid": "migration"}
+    monkeypatch.setattr(sys, "argv", ["observer", "--namespace", "mlflow", "--workspace", "workspace"])
+    monkeypatch.setattr(watch_rollup_migration.config, "load_kube_config", Mock())
+    monkeypatch.setattr(client, "CoreV1Api", Mock(return_value=core))
+    monkeypatch.setattr(client, "CustomObjectsApi", Mock(return_value=custom))
+    monkeypatch.setattr(client, "BatchV1Api", Mock())
+    monkeypatch.setattr(
+        watch_rollup_migration, "observe_migration", Mock(return_value={**observation, "migration_job": "job"}),
+    )
+
+    watch_rollup_migration.main()
+
+    name, workspace, patch = core.patch_namespaced_config_map.call_args.args
+    assert (name, workspace) == (Config.UPGRADE_VERSION_CONFIGMAP_NAME, "workspace")
+    assert patch["metadata"]["resourceVersion"] == "123"
+    assert json.loads(patch["data"][trace_rollups.MIGRATION_OBSERVATION_KEY]) == {
+        **observation, "migration_job": "job",
+    }
+
+
+def _rollup_cronjob(schedule, time_zone, resource_version):
+    return client.V1CronJob(
+        metadata=client.V1ObjectMeta(uid="rollups", resource_version=resource_version),
+        spec=client.V1CronJobSpec(
+            schedule=schedule, time_zone=time_zone,
+            job_template=client.V1JobTemplateSpec(),
+        ),
+    )
+
+
+@pytest.fixture
+def isolation_state(monkeypatch):
+    settings = {"schedule": "0 4 * * *"}
+    resource = {"metadata": {"resourceVersion": "456"}, "spec": {"traceRollups": settings}}
+    monkeypatch.setattr(trace_rollups, "_mlflow_cr", Mock(return_value=resource))
+    cronjob = _rollup_cronjob(*trace_rollups.DEFAULT_SCHEDULE, "100")
+    state = {"batch_api": Mock(), "namespace": "mlflow", "cronjob": cronjob}
+    set_schedule = Mock()
+    monkeypatch.setattr(trace_rollups, "_set_rollup_schedule", set_schedule)
+    live = _rollup_cronjob(settings["schedule"], trace_rollups.DEFAULT_SCHEDULE[1], "101")
+    isolated = trace_rollups.ISOLATED_ROLLUP_TIMING
+    read_cronjob = Mock(side_effect=[live, live, _rollup_cronjob(isolated["schedule"], isolated["timeZone"], "102")])
+    monkeypatch.setattr(trace_rollups, "_read_rollup_cronjob", read_cronjob)
+    monkeypatch.setattr(trace_rollups, "_owned_rollup_jobs", Mock(return_value=[]))
+    monkeypatch.setattr(trace_rollups, "prepare_rollup_cronjob", Mock())
+    restore = Mock()
+    monkeypatch.setattr(trace_rollups, "_restore_rollup_schedule", restore)
+    return state, read_cronjob, set_schedule, restore
+
+
+@pytest.mark.parametrize("publication_error", [None, ApiException(status=403)])
+def test_isolation_is_retained_only_after_successful_publication(monkeypatch, isolation_state, publication_error):
+    state, _, set_schedule, restore = isolation_state
+    steps = Mock()
+    monkeypatch.setattr(trace_rollups, "_verify_rollup_schedule_isolation", steps.verify)
+    steps.publish.side_effect = publication_error
+
+    if publication_error is not None:
+        with pytest.raises(ApiException):
+            with trace_rollups._isolated_rollup_schedule(state, publish=steps.publish) as checkpoint:
+                steps.seed()
+        restore.assert_called_once_with(state["batch_api"], "mlflow", checkpoint)
+    else:
+        with trace_rollups._isolated_rollup_schedule(state, publish=steps.publish) as checkpoint:
+            steps.seed()
+        restore.assert_not_called()
+    assert checkpoint["original_schedule"] == ("0 4 * * *", "Etc/UTC")
+    assert checkpoint["restore_timing"] == {"schedule": "0 4 * * *", "timeZone": None}
+    set_schedule.assert_called_once_with(trace_rollups.ISOLATED_ROLLUP_TIMING, resource_version="456")
+    assert [call[0] for call in steps.mock_calls] == ["seed", "verify", "publish"]
+
+
+@pytest.mark.parametrize(
+    ("schedules", "message"),
+    [
+        (["0 2 * * *"], "does not yet reflect the MLflow resource schedule"),
+        (["0 4 * * *", "0 6 * * *"], "changed before isolation"),
+    ],
+)
+def test_isolation_aborts_if_the_cronjob_is_stale_or_changes(isolation_state, schedules, message):
+    state, read_cronjob, set_schedule, restore = isolation_state
+    read_cronjob.side_effect = [
+        _rollup_cronjob(schedule, "Etc/UTC", str(index)) for index, schedule in enumerate(schedules)
+    ]
+
+    with pytest.raises(AssertionError, match=message):
+        with trace_rollups._isolated_rollup_schedule(state):
+            pytest.fail("Isolation started with a stale CronJob")
+
+    set_schedule.assert_not_called()
+    restore.assert_not_called()
+
+
+def test_isolation_does_not_restore_over_a_concurrent_mlflow_edit(isolation_state):
+    state, _, set_schedule, restore = isolation_state
+    set_schedule.side_effect = ApiException(status=409)
+
+    with pytest.raises(ApiException) as error:
+        with trace_rollups._isolated_rollup_schedule(state):
+            pytest.fail("Isolation started despite a resourceVersion conflict")
+
+    assert error.value.status == 409
+    set_schedule.assert_called_once_with(trace_rollups.ISOLATED_ROLLUP_TIMING, resource_version="456")
+    restore.assert_not_called()
+
+
+def test_isolation_checks_for_cleanup_if_the_patch_outcome_is_unknown(isolation_state):
+    state, _, set_schedule, restore = isolation_state
+    set_schedule.side_effect = ApiException(status=503)
+
+    with pytest.raises(ApiException) as error:
+        with trace_rollups._isolated_rollup_schedule(state):
+            pytest.fail("Isolation started without a successful patch response")
+
+    assert error.value.status == 503
+    restore.assert_called_once()

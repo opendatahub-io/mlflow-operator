@@ -75,6 +75,22 @@ ROLLUP_PROBE_COLUMNS = ("sample_count", "sum_value", "max_value", "min_value")
 RollupProbeValues = dict[str, dict[str, int | float | None]]
 
 
+class RollupDatabaseUnavailable(RuntimeError):
+    """The harness cannot currently reach PostgreSQL."""
+
+
+def is_rollup_database_unavailable(error: psycopg2.Error, connection=None) -> bool:
+    if not isinstance(error, (psycopg2.InterfaceError, psycopg2.OperationalError)):
+        return False
+    code = error.pgcode
+    return (
+        bool(connection is not None and connection.closed)
+        or not code
+        or code.startswith("08")
+        or code in {"57P01", "57P02", "57P03"}
+    )
+
+
 def _seed_trace(
     admin_client: Any,
     experiment_id: str,
@@ -215,7 +231,8 @@ def _wait_for_seeded_trace_durations(
 )
 def _database_pod(core_api: client.CoreV1Api) -> str | None:
     pods = core_api.list_namespaced_pod(
-        namespace=Config.MLFLOW_NAMESPACE, label_selector=POSTGRES_POD_LABEL
+        namespace=Config.MLFLOW_NAMESPACE, label_selector=POSTGRES_POD_LABEL,
+        _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
     )
     return next(
         (
@@ -263,7 +280,7 @@ def _start_database_port_forward(
     try:
         while time.monotonic() < deadline:
             if process.poll() is not None or process.stdout is None:
-                raise RuntimeError("Could not start the PostgreSQL port-forward")
+                raise RollupDatabaseUnavailable("Could not start the PostgreSQL port-forward")
             readable, _, _ = select.select([process.stdout], [], [], 0.2)
             if not readable:
                 continue
@@ -271,7 +288,7 @@ def _start_database_port_forward(
             match = forwarding_re.search(line)
             if match:
                 return process, int(match.group(1))
-        raise TimeoutError("Timed out starting the PostgreSQL port-forward")
+        raise RollupDatabaseUnavailable("Timed out starting the PostgreSQL port-forward")
     except Exception:
         _stop_database_port_forward(process)
         raise
@@ -295,6 +312,8 @@ def _postgres_ca_file(core_api: client.CoreV1Api, state: dict[str, Any]) -> str:
     configured_ca = Config.CA_BUNDLE
     if configured_ca and Path(configured_ca).is_file():
         return configured_ca
+    if ca_directory := state.get("database_ca_directory"):
+        return str(Path(ca_directory.name) / "postgres-ca-bundle.pem")
 
     config_map = core_api.read_namespaced_config_map(
         name="mlflow-ca-bundle", namespace=Config.MLFLOW_NAMESPACE
@@ -342,19 +361,22 @@ def _database_connection(
         connection_parameters["sslrootcert"] = _postgres_ca_file(core_api, state)
     try:
         connection = psycopg2.connect(**connection_parameters)
-    except (psycopg2.Error, ValueError):
-        raise RuntimeError(
-            "Could not connect to the harness PostgreSQL database"
-        ) from None
-    connection.autocommit = True
+    except (psycopg2.Error, ValueError) as exc:
+        if isinstance(exc, psycopg2.Error) and is_rollup_database_unavailable(exc):
+            raise RollupDatabaseUnavailable("Could not connect to the harness PostgreSQL database") from None
+        raise RuntimeError("Could not connect to the harness PostgreSQL database") from None
     try:
+        connection.autocommit = True
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT set_config('statement_timeout', %s, false)",
                 (f"{SQL_EXEC_TIMEOUT_SECONDS}s",),
             )
-    except psycopg2.Error:
+    except psycopg2.Error as exc:
+        unavailable = is_rollup_database_unavailable(exc, connection)
         connection.close()
+        if unavailable:
+            raise RollupDatabaseUnavailable("Lost the harness PostgreSQL connection during setup") from None
         raise RuntimeError(
             "Could not configure the harness PostgreSQL query timeout"
         ) from None
@@ -374,7 +396,9 @@ def _database_query(
             if cursor.description is None:
                 return ""
             rows = cursor.fetchall()
-    except psycopg2.Error:
+    except psycopg2.Error as exc:
+        if is_rollup_database_unavailable(exc, state["database_connection"]):
+            raise RollupDatabaseUnavailable("Lost the harness PostgreSQL connection during a query") from None
         raise RuntimeError("Trace-rollup database query failed") from None
 
     def format_value(value: Any) -> str:
@@ -393,6 +417,7 @@ def _mlflow_cr(custom_api: client.CustomObjectsApi) -> dict[str, Any]:
         version=MLFLOW_API_VERSION,
         plural=MLFLOW_API_PLURAL,
         name="mlflow",
+        _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
     )
 
 
@@ -565,32 +590,9 @@ def prepare_rollup_backend(test_context: TestContext) -> dict[str, Any]:
     ):
         pytest.fail("Tracking Deployment is not ready on the harness backend Secret")
 
-    database_pod = _database_pod(core_api=core_api)
-    if not database_pod:
-        pytest.fail("Harness PostgreSQL pod was not found")
-    port_forward, local_port = _start_database_port_forward(database_pod)
-    state.update(
-        {
-            "database": database,
-            "database_user": database_user,
-            "database_pod": database_pod,
-            "database_port_forward": port_forward,
-        }
-    )
-    state["database_connection"] = _database_connection(
-        backend_uri=backend_uri,
-        local_port=local_port,
-        core_api=core_api,
-        state=state,
-    )
-    current_database = _database_query(
-        state=state,
-        sql="SELECT current_database()",
-    )
-    if current_database != database:
-        pytest.fail(
-            f"PostgreSQL connected to {current_database!r}, expected harness database {database!r}"
-        )
+    state.update(database=database, database_user=database_user)
+    _connect_rollup_database(state, backend_uri)
+    state["reconnect_database"] = lambda: _connect_rollup_database(state, backend_uri)
 
     state.update(
         backend_secret_name=DB_CREDENTIALS_SECRET_NAME,
@@ -602,6 +604,36 @@ def prepare_rollup_backend(test_context: TestContext) -> dict[str, Any]:
         trace_status_passes=[],
     )
     return spec
+
+
+def _disconnect_rollup_database(state: dict[str, Any]) -> None:
+    connection = state.pop("database_connection", None)
+    if connection is not None:
+        connection.close()
+    _stop_database_port_forward(state.pop("database_port_forward", None))
+
+
+def _connect_rollup_database(state: dict[str, Any], backend_uri: str) -> None:
+    _disconnect_rollup_database(state)
+    core_api = state["core_api"]
+    database_pod = _database_pod(core_api=core_api)
+    if not database_pod:
+        raise RollupDatabaseUnavailable("Harness PostgreSQL pod was not found")
+    port_forward, local_port = _start_database_port_forward(database_pod)
+    state.update(database_pod=database_pod, database_port_forward=port_forward)
+    verified = False
+    try:
+        state["database_connection"] = _database_connection(
+            backend_uri=backend_uri, local_port=local_port, core_api=core_api, state=state,
+        )
+        database = state["database"]
+        current_database = _database_query(state=state, sql="SELECT current_database()")
+        if current_database != database:
+            pytest.fail(f"PostgreSQL connected to {current_database!r}, expected harness database {database!r}")
+        verified = True
+    finally:
+        if not verified:
+            _disconnect_rollup_database(state)
 
 
 def prepare_rollup_cronjob(state: dict[str, Any]) -> client.V1CronJob:
@@ -1146,10 +1178,8 @@ def action_cleanup_trace_rollups(test_context: TestContext, *, preserve_dataset:
         except Exception as exc:
             cleanup_errors.append(str(exc))
 
-    connection = state.pop("database_connection", None)
-    if connection is not None:
-        connection.close()
-    _stop_database_port_forward(state.pop("database_port_forward", None))
+    _disconnect_rollup_database(state)
+    state.pop("reconnect_database", None)
     ca_directory = state.pop("database_ca_directory", None)
     if ca_directory is not None:
         ca_directory.cleanup()

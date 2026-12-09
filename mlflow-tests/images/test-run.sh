@@ -441,6 +441,8 @@ fi
 # run_suite is somehow called outside the loop (e.g. during development/debugging).
 STORAGE_TYPE="${STORAGE_TYPE:-file}"
 UPGRADE_TEST_WORKSPACE="${upgrade_test_workspace:-${upgrade_workspace:-mlflow-upgrade-test-workspace}}"
+UPGRADE_TEST_WORKSPACE="${UPGRADE_TEST_WORKSPACE#"${UPGRADE_TEST_WORKSPACE%%[![:space:]]*}"}"
+UPGRADE_TEST_WORKSPACE="${UPGRADE_TEST_WORKSPACE%"${UPGRADE_TEST_WORKSPACE##*[![:space:]]}"}"
 export upgrade_test_workspace="$UPGRADE_TEST_WORKSPACE"
 export upgrade_workspace="$UPGRADE_TEST_WORKSPACE"
 
@@ -595,10 +597,14 @@ DB_SSLMODE="${DB_SSLMODE:-}"
 # `tr </dev/urandom | head` exits 141 on Linux and aborts the suite.
 RANDOM_SUFFIX=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'a-z0-9' | head -c 8)
 WORKSPACE_LIST="${workspaces:-workspace1-${RANDOM_SUFFIX},workspace2-${RANDOM_SUFFIX}}"
+MANAGE_ROLLUP_UPGRADE_WORKSPACES=false
 if [ -n "$INFERRED_UPGRADE_PHASE" ]; then
     WORKSPACE_LIST="$UPGRADE_TEST_WORKSPACE"
     if [ "${OPENSHIFT_TRACE_ROLLUP_UPGRADE:-false}" = "true" ]; then
-        WORKSPACE_LIST+=",${UPGRADE_TEST_WORKSPACE}-isolation"
+        MANAGE_ROLLUP_UPGRADE_WORKSPACES=true
+        isolation_workspace="$(python3 "$REPO_ROOT/mlflow-tests/src/mlflow_tests/utils/workspace_names.py" \
+            "$UPGRADE_TEST_WORKSPACE")"
+        WORKSPACE_LIST+=",${isolation_workspace}"
     fi
 fi
 # Export so pytest (Config.WORKSPACES) reads the same names RBAC is set up for
@@ -613,6 +619,7 @@ declare -A _TEST_CA_ENV_VALUES=()
 declare -A _TEST_CA_ENV_WAS_SET=()
 _TEST_CA_ENV_CAPTURED=false
 _CREATED_WORKSPACES=""  # tracks only namespaces created by this run (not pre-existing)
+_BOUND_WORKSPACES=""    # tracks workspace RoleBindings applied by this run
 # Set to true after the first suite so subsequent suites skip re-deploying the operator.
 _OPERATOR_DEPLOYED=false
 
@@ -1045,7 +1052,11 @@ cleanup() {
     done
 
     if [ "$should_cleanup_mlflow" = "true" ]; then
-        for ws in $(echo "$WORKSPACE_LIST" | tr ',' ' '); do
+        local cleanup_workspaces="$WORKSPACE_LIST"
+        if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ]; then
+            cleanup_workspaces="$_BOUND_WORKSPACES"
+        fi
+        for ws in $(echo "$cleanup_workspaces" | tr ',' ' '); do
             ws=$(echo "$ws" | xargs); [ -z "$ws" ] && continue
             kubectl delete rolebinding "mlflow-permissions-${MLFLOW_NAME}" -n "$ws" --ignore-not-found 2>/dev/null || true
         done
@@ -1079,6 +1090,31 @@ terminate_on_signal() {
     cleanup "$signal_status" || true
     exit "$signal_status"
 }
+
+rollup_workspace_state() {
+    local namespace="$1" identity
+    if ! identity="$(kubectl get namespace "$namespace" --ignore-not-found \
+        -o 'jsonpath={.metadata.name}{"|"}{.metadata.labels.mlflow\.opendatahub\.io/upgrade-test-workspace}')"; then
+        return 1
+    fi
+    case "$identity" in
+        "") printf 'missing' ;;
+        "$namespace|$UPGRADE_TEST_WORKSPACE") printf 'owned' ;;
+        *) echo "ERROR: Namespace $namespace is not owned by upgrade workspace $UPGRADE_TEST_WORKSPACE." >&2; return 1 ;;
+    esac
+}
+
+# Check both namespaces before CSV patching, deployment, or installing cleanup
+# traps that could delete resources from a cluster the harness has not touched.
+if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ]; then
+    if [[ ${#UPGRADE_TEST_WORKSPACE} -gt 63 || ! "$UPGRADE_TEST_WORKSPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
+        fail_run "test_config" "Invalid upgrade_test_workspace namespace name: ${UPGRADE_TEST_WORKSPACE}"
+    fi
+    for ws in ${WORKSPACE_LIST//,/ }; do
+        rollup_workspace_state "$ws" >/dev/null || \
+            fail_run "test_workspace_ownership" "Could not verify ownership of namespace ${ws}"
+    done
+fi
 
 trap 'cleanup "$?"' EXIT
 trap 'terminate_on_signal 130' INT
@@ -1144,11 +1180,16 @@ EOF
     for ws in $(echo "$WORKSPACE_LIST" | tr ',' ' '); do
         ws=$(echo "$ws" | xargs)
         [ -z "$ws" ] && continue
+        if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ] && \
+            [ "$(rollup_workspace_state "$ws")" != "owned" ]; then
+            return 1
+        fi
         kubectl create rolebinding "mlflow-permissions-${MLFLOW_NAME}" \
             --clusterrole=admin \
             --serviceaccount="${NAMESPACE}:${MLFLOW_SA_NAME}" \
             -n "$ws" \
-            --dry-run=client -o yaml | kubectl apply -f -
+            --dry-run=client -o yaml | kubectl apply -f - || return 1
+        _BOUND_WORKSPACES="${_BOUND_WORKSPACES:+${_BOUND_WORKSPACES},}${ws}"
     done
 
     kubectl create rolebinding "mlflow-permissions-${MLFLOW_NAME}" \
@@ -1196,8 +1237,10 @@ run_suite_body() {
         && [[ "$BACKEND_STORE" == "postgres" || "$BACKEND_STORE" == "postgresql" ]]; then
         if [ -n "$INFERRED_UPGRADE_PHASE" ]; then
             upgrade_rollups_enabled=true
-            # Leave the legacy source CR untouched so upgrade exercises SQL defaults.
-            if [[ "$INFERRED_UPGRADE_PHASE" == pre_upgrade && "$MLFLOW_TEST_SUPPORTED_VERSION" =~ ^v?([0-9]+)\.([0-9]+) ]] \
+            # The OpenShift upgrade exercises operator defaults and isolates the schedule
+            # after checking the live version.
+            if [ "${OPENSHIFT_TRACE_ROLLUP_UPGRADE:-false}" != "true" ] \
+                && [[ "$INFERRED_UPGRADE_PHASE" == pre_upgrade && "$MLFLOW_TEST_SUPPORTED_VERSION" =~ ^v?([0-9]+)\.([0-9]+) ]] \
                 && (( BASH_REMATCH[1] > 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] >= 17) )); then
                 configure_rollup_schedule=true
             fi
@@ -1208,9 +1251,29 @@ run_suite_body() {
     fi
 
     # ── Workspace namespaces (idempotent) ────────────────────────────────────────
+    local workspace_state
     for ws in $(echo "$WORKSPACE_LIST" | tr ',' ' '); do
         ws=$(echo "$ws" | xargs); [ -z "$ws" ] && continue
-        if ! kubectl get namespace "$ws" &>/dev/null; then
+        if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ]; then
+            if ! workspace_state="$(rollup_workspace_state "$ws")"; then
+                fail_suite "test_workspace_ownership" "Could not verify ownership of namespace ${ws}"
+                return 1
+            fi
+            [ "$workspace_state" = "missing" ] || continue
+            if ! kubectl create -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: "$ws"
+  labels:
+    mlflow.opendatahub.io/upgrade-test-workspace: "$UPGRADE_TEST_WORKSPACE"
+EOF
+            then
+                fail_suite "test_create_workspace_namespace" "Failed to create owned workspace namespace ${ws}"
+                return 1
+            fi
+            _CREATED_WORKSPACES="${_CREATED_WORKSPACES:+${_CREATED_WORKSPACES},}${ws}"
+        elif ! kubectl get namespace "$ws" &>/dev/null; then
             if ! kubectl create namespace "$ws"; then
                 fail_suite "test_create_workspace_namespace" "Failed to create workspace namespace ${ws}"
                 return 1

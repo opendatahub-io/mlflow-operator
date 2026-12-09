@@ -11,8 +11,10 @@ from kubernetes import client as k8s_client
 from kubernetes.client.rest import ApiException
 from mlflow.genai.skill_content.digest import compute_tree_digest
 from packaging.version import Version
+from urllib3.exceptions import MaxRetryError, ProtocolError, TimeoutError as HTTPTimeoutError
 
 from mlflow_tests.utils.client import ClientManager
+from ..actions.job_utils import JOB_API_REQUEST_TIMEOUT_SECONDS
 from ..constants.config import Config
 
 logger = logging.getLogger(__name__)
@@ -20,6 +22,12 @@ logger = logging.getLogger(__name__)
 UPGRADE_PHASES = {"pre_upgrade", "post_upgrade"}
 REQUESTED_UPGRADE_PHASE = ""
 MISSING_POST_UPGRADE_DATASET = False
+KUBERNETES_TRANSIENT_RETRY_RULES = {
+    ApiException: lambda error: error.status in {408, 429, 500, 502, 503, 504},
+    HTTPTimeoutError: None,
+    ProtocolError: None,
+    MaxRetryError: lambda error: isinstance(error.reason, (HTTPTimeoutError, ProtocolError)),
+}
 
 
 class MissingPreUpgradeVersionConfigMapError(RuntimeError):
@@ -99,20 +107,25 @@ def get_supported_upgrade_version_from_env() -> str:
     return normalize_mlflow_version(version)
 
 
-def upsert_pre_upgrade_version_configmap(version: str) -> None:
+def upsert_pre_upgrade_version_configmap(
+    version: str, *, handoff_data: dict[str, str] | None = None
+) -> None:
     """Create or update the namespace-scoped ConfigMap used by post-upgrade selection."""
     normalized = normalize_mlflow_version(version)
     namespace = get_upgrade_test_workspace()
+    data = {**(handoff_data or {}), Config.UPGRADE_VERSION_CONFIGMAP_KEY: normalized}
     body = k8s_client.V1ConfigMap(
         metadata=k8s_client.V1ObjectMeta(
             name=Config.UPGRADE_VERSION_CONFIGMAP_NAME,
             namespace=namespace,
         ),
-        data={Config.UPGRADE_VERSION_CONFIGMAP_KEY: normalized},
+        data=data,
     )
     core_v1_api, _ = ClientManager.create_k8s_client()
     try:
-        core_v1_api.create_namespaced_config_map(namespace=namespace, body=body)
+        core_v1_api.create_namespaced_config_map(
+            namespace=namespace, body=body, _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
+        )
         logger.info(
             "Created upgrade version ConfigMap '%s' in namespace '%s' with version %s",
             Config.UPGRADE_VERSION_CONFIGMAP_NAME,
@@ -125,7 +138,8 @@ def upsert_pre_upgrade_version_configmap(version: str) -> None:
         core_v1_api.patch_namespaced_config_map(
             name=Config.UPGRADE_VERSION_CONFIGMAP_NAME,
             namespace=namespace,
-            body={"data": {Config.UPGRADE_VERSION_CONFIGMAP_KEY: normalized}},
+            body={"data": data},
+            _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
         )
         logger.info(
             "Patched upgrade version ConfigMap '%s' in namespace '%s' with version %s",

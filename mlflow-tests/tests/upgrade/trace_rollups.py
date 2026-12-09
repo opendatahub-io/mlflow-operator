@@ -2,8 +2,8 @@
 
 import json
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -14,16 +14,18 @@ from mlflow.utils.workspace_utils import WORKSPACE_HEADER_NAME
 from packaging.version import Version
 from psycopg2.extras import RealDictCursor
 
-from mlflow_tests.utils.wait import wait_until
+from mlflow_tests.utils.wait import retry, wait_until
 
 from ..actions.job_utils import JOB_API_REQUEST_TIMEOUT_SECONDS, wait_for_job_complete
 from ..actions.trace_rollups_actions import (
     MLFLOW_API_GROUP,
     MLFLOW_API_PLURAL,
     MLFLOW_API_VERSION,
+    ROLLUPS_CRONJOB_NAME,
     ROLLUPS_TEST_SCHEDULE,
     ROLLUPS_TEST_TIME_ZONE,
     ROLLUP_TABLE,
+    _mlflow_cr,
     action_cleanup_trace_rollups,
     action_query_trace_rollup_metrics,
     action_read_trace_rollup_rows,
@@ -41,7 +43,7 @@ from ..validations.trace_rollups_validations import (
     validate_trace_rollup_rows,
     validate_trace_rollup_traces_seeded,
 )
-from .actions import action_ensure_upgrade_experiment, action_write_pre_upgrade_version_configmap
+from .actions import action_ensure_upgrade_experiment
 from .rollup_upgrade import (
     DEFAULT_SCHEDULE,
     JOB_LABEL,
@@ -53,10 +55,19 @@ from .rollup_upgrade import (
     verify_baseline,
     verify_initial_rollups,
 )
-from .utils import get_pre_upgrade_version_from_configmap, normalize_mlflow_version
+from .utils import (
+    KUBERNETES_TRANSIENT_RETRY_RULES,
+    get_pre_upgrade_version_from_configmap,
+    normalize_mlflow_version,
+    upsert_pre_upgrade_version_configmap,
+)
 
-HANDOFF_NAME = "mlflow-upgrade-trace-rollups"
+ROLLUP_EXPERIMENT_NAME = "mlflow-upgrade-trace-rollups"
+LEGACY_HANDOFF_NAME = "mlflow-upgrade-trace-rollups"
+ROLLUP_DATASET_KEY = "dataset"
+MIGRATION_OBSERVATION_KEY = "migration_observation"
 MAINTENANCE_HANDOFF_NAME = "mlflow-trace-rollup-maintenance"
+ISOLATED_ROLLUP_TIMING = {"schedule": ROLLUPS_TEST_SCHEDULE, "timeZone": ROLLUPS_TEST_TIME_ZONE}
 RHOAI_SOURCE_REVISION = "a8b9c0d1e2f3"
 RHOAI_TARGET_REVISION = "e7d1f4b2a9c6"
 RHOAI_ROLLUP_TABLES = (
@@ -131,13 +142,16 @@ def _verify_rhoai_schema(connection, *, target: bool) -> None:
             )
 
 
-def _set_rollup_schedule(trace_rollups: dict | None) -> None:
+def _set_rollup_schedule(trace_rollups: dict | None, *, resource_version: str | None = None) -> None:
+    patch = {"spec": {"traceRollups": trace_rollups}}
+    if resource_version is not None:
+        patch["metadata"] = {"resourceVersion": resource_version}
     client.CustomObjectsApi().patch_cluster_custom_object(
         MLFLOW_API_GROUP,
         MLFLOW_API_VERSION,
         MLFLOW_API_PLURAL,
         "mlflow",
-        {"spec": {"traceRollups": trace_rollups}},
+        patch,
         _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
     )
 
@@ -205,73 +219,155 @@ def _snapshot(connection, experiment_id: str) -> list[dict]:
         return cursor.fetchall()
 
 
+def _read_rollup_cronjob(batch, namespace: str) -> client.V1CronJob:
+    return batch.read_namespaced_cron_job(
+        ROLLUPS_CRONJOB_NAME, namespace, _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS
+    )
+
+
+def _rollup_schedule(cronjob: client.V1CronJob) -> tuple[str, str | None]:
+    return cronjob.spec.schedule, cronjob.spec.time_zone
+
+
+def _owned_rollup_jobs(state: dict, cronjob_uid: str) -> list[client.V1Job]:
+    jobs = state["batch_api"].list_namespaced_job(
+        state["namespace"], _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS
+    )
+    return [
+        job for job in jobs.items
+        if any(ref.uid == cronjob_uid for ref in job.metadata.owner_references or [])
+    ]
+
+
+def _last_rollup_schedule_time(cronjob: client.V1CronJob) -> str | None:
+    timestamp = cronjob.status.last_schedule_time if cronjob.status else None
+    return timestamp.isoformat() if timestamp else None
+
+
+def _verify_rollup_schedule_isolation(state: dict, checkpoint: dict) -> None:
+    cronjob_uid = checkpoint["cronjob_uid"]
+    live = _read_rollup_cronjob(state["batch_api"], state["namespace"])
+    assert live.metadata.uid == cronjob_uid, "Rollup CronJob was replaced during isolation"
+    assert _rollup_schedule(live) == (ROLLUPS_TEST_SCHEDULE, ROLLUPS_TEST_TIME_ZONE), (
+        "Rollup CronJob lost its test schedule during isolation"
+    )
+    # CronJob status can reveal scheduled runs whose Jobs were already pruned.
+    assert _last_rollup_schedule_time(live) == checkpoint["last_schedule_time"], (
+        "Rollup CronJob scheduled a Job during isolation"
+    )
+    unexpected = [
+        job.metadata.name for job in _owned_rollup_jobs(state, cronjob_uid)
+        if job.metadata.uid not in checkpoint["job_uids"]
+        and job.metadata.name not in state["test_created_job_names"]
+    ]
+    assert not unexpected, f"Unexpected rollup Jobs during isolation: {unexpected}"
+
+
+def _restore_rollup_schedule(batch, namespace: str, checkpoint: dict) -> None:
+    restore_timing = checkpoint["restore_timing"]
+    original_timing = {key: (restore_timing or {}).get(key) for key in ISOLATED_ROLLUP_TIMING}
+
+    @wait_until(
+        description="restoring the MLflow rollup schedule settings",
+        timeout=30,
+        retry_rules={ApiException: lambda exc: exc.status == 409},
+    )
+    def restore_settings() -> bool:
+        resource = _mlflow_cr(client.CustomObjectsApi())
+        current_settings = resource["spec"].get("traceRollups") or {}
+        current_timing = {key: current_settings.get(key) for key in ISOLATED_ROLLUP_TIMING}
+        if current_timing == original_timing:
+            return True
+        if current_timing != ISOLATED_ROLLUP_TIMING:
+            raise AssertionError(f"Rollup schedule settings changed during isolation: {current_timing}")
+
+        timing_patch = original_timing
+        if restore_timing is None and current_settings.keys() == ISOLATED_ROLLUP_TIMING.keys():
+            timing_patch = None
+        _set_rollup_schedule(timing_patch, resource_version=resource["metadata"]["resourceVersion"])
+        return True
+
+    restore_settings()
+    wait_until(description="restored rollup schedule", timeout=180, interval=2)(
+        lambda: _rollup_schedule(_read_rollup_cronjob(batch, namespace))
+        == tuple(checkpoint["original_schedule"])
+    )()
+
+
 @contextmanager
 def _isolated_rollup_schedule(
-    state: dict, *, original_settings: dict | None = None,
-) -> Iterator[None]:
-    """Keep scheduled Jobs out of the one-off materialization check."""
+    state: dict, *, publish: Callable[[], None] | None = None,
+) -> Iterator[dict]:
+    """Drain existing Jobs and establish the schedule guard for the snapshot."""
     batch = state["batch_api"]
     namespace = state["namespace"]
-    cronjob = state["cronjob"]
-    original_schedule = (cronjob.spec.schedule, cronjob.spec.time_zone)
-
-    def owned_jobs():
-        return [
-            job
-            for job in batch.list_namespaced_job(
-                namespace,
-            label_selector=JOB_LABEL,
-                _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
-            ).items
-            if any(ref.uid == cronjob.metadata.uid for ref in job.metadata.owner_references or [])
-        ]
-
-    def live_schedule() -> tuple[str, str | None]:
-        live = batch.read_namespaced_cron_job(
-            cronjob.metadata.name, namespace, _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS
-        )
-        assert live.metadata.uid == cronjob.metadata.uid, "Rollup CronJob was replaced"
-        return live.spec.schedule, live.spec.time_zone
+    resource = _mlflow_cr(client.CustomObjectsApi())
+    settings = resource["spec"].get("traceRollups")
+    timing = (
+        {key: settings.get(key) for key in ISOLATED_ROLLUP_TIMING}
+        if settings is not None else None
+    )
+    expected_schedule = (
+        (timing or {}).get("schedule") or DEFAULT_SCHEDULE[0],
+        (timing or {}).get("timeZone") or DEFAULT_SCHEDULE[1],
+    )
+    cronjob = _read_rollup_cronjob(batch, namespace)
+    assert cronjob.metadata.uid == state["cronjob"].metadata.uid, "Rollup CronJob was replaced before isolation"
+    assert cronjob.spec.suspend is not True, "Trace-rollup scheduling is suspended"
+    assert _rollup_schedule(cronjob) == expected_schedule, (
+        "Rollup CronJob does not yet reflect the MLflow resource schedule"
+    )
+    checkpoint = {
+        "cronjob_uid": cronjob.metadata.uid,
+        "original_schedule": expected_schedule,
+        "restore_timing": timing,
+    }
 
     @wait_until(
         description="isolated rollup schedule and finished Jobs",
         timeout=180,
         interval=2,
-        until=lambda uids: uids is not None,
     )
-    def finished_jobs() -> set[str] | None:
-        if live_schedule() != (ROLLUPS_TEST_SCHEDULE, ROLLUPS_TEST_TIME_ZONE):
-            return None
-        jobs = owned_jobs()
+    def jobs_drained() -> bool:
+        live = _read_rollup_cronjob(batch, namespace)
+        assert live.metadata.uid == cronjob.metadata.uid, "Rollup CronJob was replaced"
+        if _rollup_schedule(live) != (ROLLUPS_TEST_SCHEDULE, ROLLUPS_TEST_TIME_ZONE):
+            return False
+        jobs = _owned_rollup_jobs(state, cronjob.metadata.uid)
         for job in jobs:
             if not job.status or not any(
                 condition.status == "True" and condition.type in {"Complete", "Failed"}
                 for condition in job.status.conditions or []
             ):
-                return None
-        return {job.metadata.uid for job in jobs}
+                return False
+        checkpoint["job_uids"] = sorted(job.metadata.uid for job in jobs)
+        checkpoint["last_schedule_time"] = _last_rollup_schedule_time(live)
+        return True
 
-    _set_rollup_schedule({"schedule": ROLLUPS_TEST_SCHEDULE, "timeZone": ROLLUPS_TEST_TIME_ZONE})
+    latest_cronjob = _read_rollup_cronjob(batch, namespace)
+    assert (
+        latest_cronjob.metadata.uid == cronjob.metadata.uid
+        and latest_cronjob.metadata.resource_version == cronjob.metadata.resource_version
+    ), "Rollup CronJob changed before isolation"
+    restore_required = True
     try:
-        existing_uids = finished_jobs()
+        try:
+            _set_rollup_schedule(ISOLATED_ROLLUP_TIMING, resource_version=resource["metadata"]["resourceVersion"])
+        except ApiException as exc:
+            if exc.status == 409:
+                # The version precondition rejected the patch, so there is nothing to undo.
+                restore_required = False
+            raise
+        jobs_drained()
         prepare_rollup_cronjob(state)
-        yield
-        # A CronJob controller pass already in flight could still create a Job.
-        unexpected = [
-            job.metadata.name
-            for job in owned_jobs()
-            if job.metadata.uid not in existing_uids
-            and job.metadata.name not in state["test_created_job_names"]
-        ]
-        assert not unexpected, f"Scheduled rollup Jobs ran during the one-off check: {unexpected}"
+        yield checkpoint
+        _verify_rollup_schedule_isolation(state, checkpoint)
+        if publish is not None:
+            publish()
+            restore_required = False
     finally:
-        restore = None
-        if original_settings is not None:
-            restore = {key: original_settings.get(key) for key in ("schedule", "timeZone")}
-        _set_rollup_schedule(restore)
-        wait_until(description="restored rollup schedule", timeout=180, interval=2)(
-            lambda: live_schedule() == original_schedule
-        )()
+        if restore_required:
+            _restore_rollup_schedule(batch, namespace, checkpoint)
 
 
 def seed_rollups(test_context: TestContext, *, source_gate: str) -> None:
@@ -279,73 +375,129 @@ def seed_rollups(test_context: TestContext, *, source_gate: str) -> None:
     runtime_version = _runtime_version(workspace)
     _select_source(runtime_version, source_gate=source_gate)
     source = normalize_mlflow_version(runtime_version)
-    rhoai_upgrade = source_gate == "3.14"
-    if rhoai_upgrade:
+    if source_gate == "3.14":
         assert Version(runtime_version).public == "3.14.0", (
             f"Expected MLflow 3.14.0, got {runtime_version}"
         )
-    with _backend(test_context) as spec:
-        state = test_context.trace_rollups_state
-        connection = state["database_connection"]
-        if rhoai_upgrade:
+        with _backend(test_context) as spec:
             _verify_operator_defaults(spec)
-            _verify_rhoai_schema(connection, target=False)
+            _verify_rhoai_schema(test_context.trace_rollups_state["database_connection"], target=False)
             identity = mlflow_upgrade_state(client.CustomObjectsApi())
             dataset = seed_baseline(test_context, identity)
-            _write_handoff(test_context, {"source_version": source, **dataset})
-            return
+        _write_handoff(test_context, {"source_version": source, **dataset})
+        return
+
+    dataset = {"source_version": source}
+    # A failed backend cleanup must also restore the original schedule.
+    with ExitStack() as isolation, _backend(test_context):
+        state = test_context.trace_rollups_state
+        connection = state["database_connection"]
         prepare_rollup_cronjob(state)
-        test_context.upgrade_state["current_experiment"] = {"experiment_name": HANDOFF_NAME}
+        checkpoint = isolation.enter_context(_isolated_rollup_schedule(
+            state, publish=lambda: _write_handoff(test_context, dataset),
+        ))
+        test_context.upgrade_state["current_experiment"] = {"experiment_name": ROLLUP_EXPERIMENT_NAME}
         action_ensure_upgrade_experiment(test_context)
         action_seed_trace_rollup_traces(test_context)
         validate_trace_rollup_traces_seeded(test_context)
-        dataset = {
-            "source_version": source,
+        dataset.update({
             "experiment_id": test_context.active_experiment_id,
             "start_time_ms": state["start_time_ms"],
             "end_time_ms": state["end_time_ms"],
             "latencies_by_day": {
                 day.isoformat(): values for day, values in state["trace_latencies_by_day"].items()
             },
-        }
+        })
         action_run_trace_rollup_job(test_context)
         action_read_trace_rollup_rows(test_context)
         validate_trace_rollup_rows(test_context)
         dataset["rows"] = _snapshot(connection, test_context.active_experiment_id)
         assert dataset["rows"], "No materialized trace metric rows to preserve"
-        _write_handoff(test_context, dataset)
+        dataset["schedule_isolation"] = checkpoint
 
 
+@retry(
+    description="publishing the trace-rollup upgrade handoff",
+    max_attempts=4,
+    retry_rules=KUBERNETES_TRANSIENT_RETRY_RULES,
+)
 def _write_handoff(test_context: TestContext, dataset: dict) -> None:
-    test_context.trace_rollups_state["core_api"].create_namespaced_config_map(
-        test_context.active_workspace,
-        client.V1ConfigMap(
-            metadata=client.V1ObjectMeta(name=HANDOFF_NAME),
-            data={"dataset": json.dumps(dataset)},
-        ),
+    source = dataset["source_version"]
+    upsert_pre_upgrade_version_configmap(
+        source,
+        handoff_data={ROLLUP_DATASET_KEY: json.dumps(dataset), MIGRATION_OBSERVATION_KEY: ""},
     )
-    # Also support running just the rollup pair with pytest -k.
-    action_write_pre_upgrade_version_configmap(test_context)
+    test_context.upgrade_observed_state["pre_upgrade_version"] = source
+
+
+def read_rollup_handoff(core: client.CoreV1Api, workspace: str) -> tuple[client.V1ConfigMap, dict] | None:
+    """Return the published rollup dataset and the ConfigMap holding its evidence."""
+    try:
+        selector = core.read_namespaced_config_map(
+            Config.UPGRADE_VERSION_CONFIGMAP_NAME, workspace, _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
+        )
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        return None
+
+    selection = selector.data or {}
+    source = normalize_mlflow_version(selection.get(Config.UPGRADE_VERSION_CONFIGMAP_KEY, ""))
+    handoff = selector
+    if ROLLUP_DATASET_KEY not in selection:
+        try:
+            handoff = core.read_namespaced_config_map(
+                LEGACY_HANDOFF_NAME, workspace, _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            return None
+
+    dataset = json.loads(handoff.data[ROLLUP_DATASET_KEY])
+    dataset_source = normalize_mlflow_version(dataset["source_version"])
+    assert dataset_source == source, (
+        f"Rollup dataset source {dataset_source} does not match recorded source {source}"
+    )
+    return handoff, dataset
 
 
 def verify_rollups(test_context: TestContext, *, source_gate: str) -> None:
     selected = get_pre_upgrade_version_from_configmap()
     _select_source(selected, source_gate=source_gate)
     workspace = test_context.active_workspace
-    configmap = client.CoreV1Api().read_namespaced_config_map(HANDOFF_NAME, workspace)
-    dataset = json.loads(configmap.data["dataset"])
-    dataset_source = normalize_mlflow_version(dataset["source_version"])
-    assert dataset_source == selected, (
-        f"Rollup dataset source {dataset_source} does not match recorded source {selected}"
+    handoff = read_rollup_handoff(client.CoreV1Api(), workspace)
+    assert handoff is not None, "No trace-rollup dataset was published for this upgrade"
+    configmap, dataset = handoff
+    assert normalize_mlflow_version(dataset["source_version"]) == selected, (
+        "The rollup upgrade source changed after post-upgrade test selection"
     )
     if source_gate == "3.14":
         _verify_rhoai_upgrade(test_context, dataset)
         return
+    checkpoint = dataset["schedule_isolation"]
+    try:
+        if Config.OPENSHIFT_TRACE_ROLLUP_UPGRADE:
+            observation = json.loads(configmap.data.get(MIGRATION_OBSERVATION_KEY) or "null")
+            assert observation and observation["cronjob_uid"] == checkpoint["cronjob_uid"], (
+                "Missing live migration suspension evidence. Run the rollup migration observer "
+                "before triggering the upgrade from MLflow 3.17 or newer."
+            )
+        _verify_preserved_rollups(test_context, dataset, workspace)
+    finally:
+        _restore_rollup_schedule(client.BatchV1Api(), Config.MLFLOW_NAMESPACE, checkpoint)
+
+
+def _verify_preserved_rollups(test_context: TestContext, dataset: dict, workspace: str) -> None:
     experiment_id = dataset["experiment_id"]
-    experiment = test_context.user_client.get_experiment_by_name(HANDOFF_NAME)
+    experiment = test_context.user_client.get_experiment_by_name(ROLLUP_EXPERIMENT_NAME)
     assert experiment is not None and experiment.experiment_id == experiment_id
 
-    with _backend(test_context):
+    with _backend(test_context) as spec:
+        timing = spec.get("traceRollups") or {}
+        assert all(timing.get(key) == value for key, value in ISOLATED_ROLLUP_TIMING.items()), (
+            "MLflow resource lost its isolated rollup schedule across the upgrade"
+        )
         state = test_context.trace_rollups_state
         connection = state["database_connection"]
         test_context.active_experiment_id = experiment_id
@@ -359,12 +511,14 @@ def verify_rollups(test_context: TestContext, *, source_gate: str) -> None:
             },
         )
         prepare_rollup_cronjob(state)
+        checkpoint = dataset["schedule_isolation"]
+        _verify_rollup_schedule_isolation(state, checkpoint)
         assert _table_exists(connection), "Migration did not create the rollup schema"
-        # Read before any Job can reconstruct rows lost during migration.
         assert _snapshot(connection, experiment_id) == dataset["rows"], (
             f"Trace rollup rows changed across migration for experiment {experiment_id}"
         )
         _validate_rollup_results(test_context)
+        _verify_rollup_schedule_isolation(state, checkpoint)
 
 
 def _verify_rhoai_upgrade(test_context: TestContext, dataset: dict) -> None:
@@ -388,13 +542,27 @@ def _verify_rhoai_upgrade(test_context: TestContext, dataset: dict) -> None:
             verify_initial_rollups(test_context, dataset, name)
 
 
-def _read_handoff_data(core: client.CoreV1Api, name: str, workspace: str) -> dict:
+def _verify_rollup_aging(test_context: TestContext, core: client.CoreV1Api, workspace: str) -> None:
     try:
-        return core.read_namespaced_config_map(name, workspace).data or {}
+        handoff = core.read_namespaced_config_map(MAINTENANCE_HANDOFF_NAME, workspace)
     except ApiException as exc:
         if exc.status != 404:
             raise
-        return {}
+        pytest.fail("Run the rollup maintenance test before natural aging")
+    aging = (handoff.data or {}).get("maintenance")
+    assert aging is not None, "Run the rollup maintenance test before natural aging"
+
+    def save_checkpoint(checkpoint: dict) -> None:
+        core.patch_namespaced_config_map(
+            MAINTENANCE_HANDOFF_NAME,
+            workspace,
+            {
+                "metadata": {"resourceVersion": handoff.metadata.resource_version},
+                "data": {"maintenance": json.dumps(checkpoint)},
+            },
+        )
+
+    check_aging(test_context, json.loads(aging), save_checkpoint=save_checkpoint)
 
 
 def verify_rollup_maintenance(test_context: TestContext) -> None:
@@ -408,21 +576,18 @@ def verify_rollup_maintenance(test_context: TestContext) -> None:
         core = state["core_api"]
         prepare_rollup_cronjob(state)
         if os.environ.get("OPENSHIFT_TRACE_ROLLUP_AGING") == "true":
-            maintenance_data = _read_handoff_data(core, MAINTENANCE_HANDOFF_NAME, workspace)
-            aging = maintenance_data.get("maintenance")
-            assert aging is not None, "Run the rollup maintenance test before natural aging"
-            check_aging(test_context, json.loads(aging))
+            _verify_rollup_aging(test_context, core, workspace)
             return
 
-        upgrade_data = _read_handoff_data(core, HANDOFF_NAME, workspace)
-        dataset = json.loads(upgrade_data.get("dataset", "{}"))
+        handoff = read_rollup_handoff(core, workspace)
+        dataset = handoff[1] if handoff is not None else {}
         if dataset.get("source_version") == "3.14":
             # Give the scheduler the first pass over any seeded 3.14 data.
             _verify_operator_defaults(spec)
             identity = mlflow_upgrade_state(client.CustomObjectsApi(), dataset["platform"]["mlflow_uid"])
             state["mlflow_available_at"] = identity["available_at"]
             _await_scheduled_rollup(state)
-        with _isolated_rollup_schedule(state, original_settings=spec.get("traceRollups")):
+        with _isolated_rollup_schedule(state):
             aging = check_maintenance(test_context)
         data = {"maintenance": json.dumps(aging)}
         configmap = client.V1ConfigMap(

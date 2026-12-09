@@ -16,11 +16,12 @@ import requests
 from google.protobuf.json_format import MessageToDict
 from mlflow.entities import Feedback
 from mlflow.utils.workspace_utils import WORKSPACE_HEADER_NAME
-from psycopg2 import sql
+from psycopg2 import InterfaceError, OperationalError, sql
 
 from mlflow_tests.utils.wait import wait_until
+from mlflow_tests.utils.workspace_names import isolation_workspace_name
 
-from ..actions.job_utils import JOB_API_REQUEST_TIMEOUT_SECONDS, wait_for_job_complete
+from ..actions.job_utils import JOB_API_REQUEST_TIMEOUT_SECONDS, JOB_WAIT_TIMEOUT_SECONDS
 from ..actions.trace_rollups_actions import (
     MLFLOW_API_GROUP,
     MLFLOW_API_PLURAL,
@@ -28,7 +29,9 @@ from ..actions.trace_rollups_actions import (
     MS_PER_DAY,
     NS_PER_MS,
     ROLLUPS_CONTAINER_NAME,
+    RollupDatabaseUnavailable,
     action_run_trace_rollup_job,
+    is_rollup_database_unavailable,
 )
 from ..constants.config import Config
 from ..http_utils import get_mlflow_base_uri, get_requests_verify_value
@@ -40,6 +43,7 @@ from .rollup_comparison import (
     trace_partitions,
     utc_day,
 )
+from .utils import KUBERNETES_TRANSIENT_RETRY_RULES
 
 PREFIX = "trace-rollup-upgrade"
 EXPERIMENT_KIND = "mlflow.experimentKind"
@@ -50,6 +54,7 @@ JOB_LABEL = "mlflow.opendatahub.io/trace-rollups-instance=mlflow"
 DEFAULT_SCHEDULE = ("0 2 * * *", "Etc/UTC")
 API_METRICS = "api/3.0/mlflow/traces/metrics"
 LEGACY_TRACES = "api/2.0/mlflow/traces"
+ROUTING_PROBE_RESTORE_TIMEOUT_SECONDS = 120
 
 
 def evidence(name, data):
@@ -152,6 +157,7 @@ def _all_pages(search, **options):
 
 def _records(client, fixtures, workspace):
     records = {}
+    isolation_workspace = isolation_workspace_name(workspace)
     for fixture in fixtures:
         experiment_id = fixture["id"]
         with _workspace(fixture["workspace"], workspace):
@@ -181,7 +187,7 @@ def _records(client, fixtures, workspace):
                 f"Unexpected API inventory in {fixture['name']}: {len(runs)} runs, {len(traces)} traces"
             )
             records[experiment_id] = {"experiment": experiment_record, "runs": runs, "traces": traces}
-        peer = workspace + "-isolation" if fixture["workspace"] == workspace else workspace
+        peer = isolation_workspace if fixture["workspace"] == workspace else workspace
         with _workspace(peer, workspace):
             assert client.get_experiment_by_name(fixture["name"]) is None, (
                 f"{fixture['name']} was visible from workspace {peer}"
@@ -266,7 +272,7 @@ def seed_baseline(test_context, mlflow_identity):
     for label, namespace, kind, traced in (
         ("historical", workspace, None, True),
         ("explicit", workspace, EXPLICIT_KIND, True),
-        ("isolation", workspace + "-isolation", None, True),
+        ("isolation", isolation_workspace_name(workspace), None, True),
         ("empty", workspace, None, False),
     ):
         name = f"{PREFIX}-{label}"
@@ -339,18 +345,15 @@ def mlflow_upgrade_state(custom_api, expected_uid=None):
     return identity
 
 
-def _cutoff_day():
-    return (datetime.now(timezone.utc) - timedelta(days=1)).date()
-
-
-def _check_rollup_snapshot(snapshot, assessment_partitions, stage):
+def _check_rollup_snapshot(snapshot, assessment_partitions, stage, *, before_day):
     evidence(f"{stage}-snapshot", snapshot)
+    assert before_day is not None, f"The {stage} rollup Job crossed UTC midnight without recording its cutoff"
     traces = {(row["experiment_id"], row["request_id"]) for row in snapshot["traces"]}
     for raw_table in ("spans", "assessments"):
         assert all((row["experiment_id"], row["trace_id"]) in traces for row in snapshot[raw_table]), (
             f"Orphan {raw_table} in {stage} snapshot"
         )
-    comparison = compare_rollups(snapshot, before_day=_cutoff_day(), assessment_partitions=assessment_partitions)
+    comparison = compare_rollups(snapshot, before_day=before_day, assessment_partitions=assessment_partitions)
     evidence(f"{stage}-comparison", comparison)
 
 
@@ -360,19 +363,36 @@ def _job_details(state, name, stage):
     pods = state["core_api"].list_namespaced_pod(
         namespace, label_selector=f"job-name={name}", _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
     )
-    logs = [
-        state["core_api"].read_namespaced_pod_log(
-            pod.metadata.name, namespace, container=ROLLUPS_CONTAINER_NAME,
-            _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
-        )
-        for pod in pods.items
-        if pod.status.phase == "Succeeded"
-    ]
-    assert len(logs) == 1, f"Expected a completed Pod for rollup Job {name}"
+    completed_pods = [pod for pod in pods.items if pod.status.phase == "Succeeded"]
+    assert len(completed_pods) == 1, f"Expected a completed Pod for rollup Job {name}"
+    pod = completed_pods[0]
+    logs = state["core_api"].read_namespaced_pod_log(
+        pod.metadata.name, namespace, container=ROLLUPS_CONTAINER_NAME,
+        _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
+    )
+    rollup_container = next(
+        (status for status in pod.status.container_statuses or [] if status.name == ROLLUPS_CONTAINER_NAME),
+        None,
+    )
+    terminated = rollup_container.state.terminated if rollup_container and rollup_container.state else None
+    container_start = terminated.started_at if terminated else None
+    container_end = terminated.finished_at if terminated else None
+    cutoff_matches = re.findall(r"SQL trace rollup cutoff_ms=(\d+)\b", logs)
+    assert len(cutoff_matches) <= 1, f"Multiple rollup cutoffs reported by Job {name}"
+    cutoff_ms = int(cutoff_matches[0]) if cutoff_matches else None
+    before_day = None
+    if cutoff_ms is not None:
+        before_day = datetime.fromtimestamp(cutoff_ms // 1000, timezone.utc).date()
+    elif container_start and container_end:
+        # Older Jobs did not publish the cutoff. It is still unambiguous if
+        # the successful container ran entirely within one UTC day.
+        start_day = container_start.astimezone(timezone.utc).date()
+        if start_day == container_end.astimezone(timezone.utc).date():
+            before_day = start_day - timedelta(days=1)
     statistics = {}
     for family, built, emptied, deferred, failed, cap in re.findall(
         r"maintenance (\w+): built=(\d+), emptied=(\d+), deferred=(\d+), failed=(\d+), skipped_cap=(\d+)",
-        logs[0],
+        logs,
     ):
         statistics[family] = dict(zip(
             ("built", "emptied", "deferred", "failed", "skipped_cap"),
@@ -382,9 +402,11 @@ def _job_details(state, name, stage):
     report = {
         "name": name, "uid": job.metadata.uid, "created": job.metadata.creation_timestamp,
         "start": job.status.start_time, "completion": job.status.completion_time,
+        "container_start": container_start, "container_end": container_end,
+        "cutoff_ms": cutoff_ms, "comparison_before_day": before_day,
         "scheduled": (job.metadata.annotations or {}).get(SCHEDULED_TIMESTAMP),
         "owners": [owner.to_dict() for owner in job.metadata.owner_references or []],
-        "logs": logs[0], "statistics": statistics,
+        "logs": logs, "statistics": statistics,
     }
     if stage == "scheduled":
         available_at = datetime.fromisoformat(state["mlflow_available_at"].replace("Z", "+00:00"))
@@ -394,13 +416,14 @@ def _job_details(state, name, stage):
     evidence(f"{stage}-job", report)
     assert statistics.keys() == FAMILIES.keys(), f"Missing rollup statistics for {name}"
     assert all(not values["failed"] and not values["skipped_cap"] for values in statistics.values())
-    return statistics
+    return statistics, before_day
 
 
-def _manual_job(test_context, stage) -> None:
+def _manual_job(test_context, stage):
     action_run_trace_rollup_job(test_context)
     state = test_context.trace_rollups_state
-    _job_details(state, state["rollup_job_names"][-1], stage)
+    _, before_day = _job_details(state, state["rollup_job_names"][-1], stage)
+    return before_day
 
 
 def _joined_rollups(snapshot, *, exclude=()):
@@ -477,9 +500,9 @@ def check_maintenance(test_context):
     eligible = fixtures["eligible"]
     deferred = (int(fixtures["open"]["id"]), utc_day(historical_ms), "trace_metric")
 
-    _manual_job(test_context, "initial")
+    before_day = _manual_job(test_context, "initial")
     initial = read_snapshot(connection, ids)
-    _check_rollup_snapshot(initial, assessment_partitions, "initial")
+    _check_rollup_snapshot(initial, assessment_partitions, "initial", before_day=before_day)
     _expected_queue(initial, {deferred})
     _scalar_analytics(fixtures["recent"], recent_ms, [("TRACES", "trace_count", "COUNT", 2)], "recent")
     _scalar_analytics(fixtures["open"], historical_ms, [("TRACES", "trace_count", "COUNT", 1)], "open")
@@ -506,19 +529,19 @@ def check_maintenance(test_context):
     ]
     _scalar_analytics(eligible, historical_ms, expected, "dirty")
 
-    _manual_job(test_context, "rebuilt")
+    before_day = _manual_job(test_context, "rebuilt")
     rebuilt = read_snapshot(connection, ids)
-    _check_rollup_snapshot(rebuilt, assessment_partitions, "rebuilt")
+    _check_rollup_snapshot(rebuilt, assessment_partitions, "rebuilt", before_day=before_day)
     _expected_queue(rebuilt, {deferred})
     assert _joined_rollups(rebuilt, exclude={int(eligible["id"])}) == _joined_rollups(initial, exclude={int(eligible["id"])})
     _scalar_analytics(eligible, historical_ms, expected, "rebuilt")
 
     # The Job reports totals for the entire database. Check this run's partitions directly.
-    _manual_job(test_context, "repeat")
+    before_day = _manual_job(test_context, "repeat")
     repeat_snapshot = read_snapshot(connection, ids)
     assert _joined_rollups(repeat_snapshot) == _joined_rollups(rebuilt)
     _expected_queue(repeat_snapshot, {deferred})
-    _check_rollup_snapshot(repeat_snapshot, assessment_partitions, "repeat")
+    _check_rollup_snapshot(repeat_snapshot, assessment_partitions, "repeat", before_day=before_day)
     _scalar_analytics(eligible, historical_ms, expected, "repeat")
     evidence("aging-handoff", {
         "cases": fixtures, "recent_ms": recent_ms, "historical_ms": historical_ms, "ids": ids,
@@ -532,28 +555,46 @@ def check_maintenance(test_context):
     return {"cases": aging_cases, "recent_ms": recent_ms, "historical_ms": historical_ms}
 
 
+def _probe_value_conditions(values):
+    return sql.SQL(" AND ").join(
+        sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(column)) for column in values
+    )
+
+
 def _set_routing_probe_rows(connection, changes, *, restore=False):
+    conflicts = []
     with connection, connection.cursor() as cursor:
         for table, row_id, original, probe in changes:
             before, after = (probe, original) if restore else (original, probe)
             assignments = sql.SQL(", ").join(
                 sql.SQL("{} = %s").format(sql.Identifier(column)) for column in after
             )
-            conditions = sql.SQL(" AND ").join(
-                sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(column))
-                for column in before
-            )
             cursor.execute(
                 sql.SQL("UPDATE {} SET {} WHERE id = %s AND {}").format(
-                    sql.Identifier(table), assignments, conditions
+                    sql.Identifier(table), assignments, _probe_value_conditions(before)
                 ),
                 (*after.values(), row_id, *before.values()),
             )
-            assert cursor.rowcount == 1, f"{table} row {row_id} changed during the routing check"
+            if cursor.rowcount != 1:
+                message = f"{table} row {row_id} changed during the routing check"
+                if not restore:
+                    raise AssertionError(message)
+                # A lost commit response may leave a row already restored.
+                cursor.execute(
+                    sql.SQL("SELECT 1 FROM {} WHERE id = %s AND {}").format(
+                        sql.Identifier(table), _probe_value_conditions(original)
+                    ),
+                    (row_id, *original.values()),
+                )
+                if cursor.fetchone() is None:
+                    conflicts.append(message)
+
+    if conflicts:
+        raise AssertionError("Could not restore routing probe rows: " + ", ".join(conflicts))
 
 
 @contextmanager
-def _routing_probe(connection, snapshot, experiment_id, day, shift):
+def _routing_probe(state, snapshot, experiment_id, day, shift):
     probes = (
         ("trace_metric", "trace_count", {"sample_count": False}),
         ("trace_metric", "latency", {
@@ -580,11 +621,46 @@ def _routing_probe(connection, snapshot, experiment_id, day, shift):
             if probe:
                 changes.append((FAMILIES[family][0], row["id"], {key: original[key] for key in probe}, probe))
     assert changes, f"No rollup rows to probe for experiment {experiment_id} on {day}"
-    _set_routing_probe_rows(connection, changes)
+    try:
+        _set_routing_probe_rows(state["database_connection"], changes)
+    except (InterfaceError, OperationalError):
+        # A disconnect during commit can leave the probe applied.
+        _restore_routing_probe(state, changes)
+        raise
     try:
         yield
     finally:
-        _set_routing_probe_rows(connection, changes, restore=True)
+        _restore_routing_probe(state, changes)
+
+
+def _restore_routing_probe(state, changes):
+    def restore():
+        connection = state["database_connection"]
+        try:
+            _set_routing_probe_rows(connection, changes, restore=True)
+        except (InterfaceError, OperationalError) as exc:
+            if not is_rollup_database_unavailable(exc, connection):
+                raise
+            raise RollupDatabaseUnavailable("Lost the PostgreSQL connection while restoring routing probe rows") from None
+
+    try:
+        restore()
+        return
+    except RollupDatabaseUnavailable:
+        pass
+
+    @wait_until(
+        description="restoring routing probe rows after reconnecting to PostgreSQL",
+        timeout=ROUTING_PROBE_RESTORE_TIMEOUT_SECONDS,
+        interval=2,
+        retry_rules={RollupDatabaseUnavailable: None, **KUBERNETES_TRANSIENT_RETRY_RULES},
+    )
+    def reconnect_and_restore():
+        state["reconnect_database"]()
+        restore()
+        return True
+
+    reconnect_and_restore()
 
 
 def _check_routing_response(workspace, body, expected, name):
@@ -595,7 +671,7 @@ def _check_routing_response(workspace, body, expected, name):
     assert math.isclose(actual, expected, rel_tol=1e-12, abs_tol=1e-12), (name, actual, expected)
 
 
-def check_query_routing(connection, dataset, snapshot):
+def check_query_routing(state, dataset, snapshot):
     """Distinguish stored rollups from raw aggregation using the seeded experiment."""
     fixture = dataset["fixtures"][0]
     experiment_id = int(fixture["id"])
@@ -633,7 +709,7 @@ def check_query_routing(connection, dataset, snapshot):
          math.fsum(assessments) / len(assessments), {}),
     )
     shift = 10
-    with _routing_probe(connection, snapshot, experiment_id, day, shift):
+    with _routing_probe(state, snapshot, experiment_id, day, shift):
         for name, view, metric, aggregation, expected, options in cases:
             body = _analytics_body(fixture["id"], start, end, view, metric, aggregation, **options)
             if name.startswith("eligible"):
@@ -643,7 +719,7 @@ def check_query_routing(connection, dataset, snapshot):
 
 def verify_initial_rollups(test_context, dataset, scheduled_job):
     state = test_context.trace_rollups_state
-    statistics = _job_details(state, scheduled_job, "scheduled")
+    statistics, before_day = _job_details(state, scheduled_job, "scheduled")
     assert all(values["built"] > 0 and values["deferred"] == 0 for values in statistics.values())
     connection = state["database_connection"]
     snapshot = read_snapshot(connection, [fixture["id"] for fixture in dataset["fixtures"]])
@@ -651,12 +727,12 @@ def verify_initial_rollups(test_context, dataset, scheduled_job):
     assert len(snapshot["spans"]) == 2 * len(snapshot["traces"])
     assert len(snapshot["assessments"]) == len(snapshot["traces"])
     partitions = trace_partitions(snapshot["traces"])
-    _check_rollup_snapshot(snapshot, partitions, "scheduled")
+    _check_rollup_snapshot(snapshot, partitions, "scheduled", before_day=before_day)
     _expected_queue(snapshot, set())
     analytics = _baseline_analytics(dataset["fixtures"], dataset["first_ms"], dataset["last_ms"])
     evidence("scheduled-analytics", analytics)
     _compare_analytics(dataset["analytics"], analytics)
-    check_query_routing(connection, dataset, snapshot)
+    check_query_routing(state, dataset, snapshot)
 
 
 def _scheduled_aging_job(state, occurrence):
@@ -666,8 +742,8 @@ def _scheduled_aging_job(state, occurrence):
     wait_seconds = int(os.environ.get("RHOAI_TRACE_ROLLUP_AGING_WAIT_SECONDS", "180"))
 
     @wait_until(
-        description="the first automatically scheduled eligible rollup Job",
-        timeout=wait_seconds, interval=10, progress_interval=30,
+        description=f"a successful naturally scheduled rollup Job at or after {occurrence.isoformat()}",
+        timeout=wait_seconds + JOB_WAIT_TIMEOUT_SECONDS, interval=10, progress_interval=30,
     )
     def find_job():
         jobs = state["batch_api"].list_namespaced_job(
@@ -682,16 +758,14 @@ def _scheduled_aging_job(state, occurrence):
             ):
                 continue
             scheduled_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-            if scheduled_at == occurrence:
+            if scheduled_at >= occurrence and job.status and any(
+                condition.type == "Complete" and condition.status == "True"
+                for condition in job.status.conditions or []
+            ):
                 matches.append((scheduled_at, job.metadata.name))
         return min(matches)[1] if matches else None
 
-    name = find_job()
-    wait_for_job_complete(
-        state["batch_api"], state["core_api"], name, namespace,
-        job_description="Naturally scheduled SQL trace rollup",
-    )
-    return name
+    return find_job()
 
 
 def _complete_open(fixture):
@@ -719,13 +793,18 @@ def _first_aging_occurrence(recent_ms):
     return datetime.fromtimestamp(earliest_ms // 1000, timezone.utc).replace(hour=2)
 
 
-def check_aging(test_context, aging):
-    state = test_context.trace_rollups_state
-    connection = state["database_connection"]
-    cases = aging["cases"]
-    ids = [fixture["id"] for fixture in cases.values()]
-    recent, historical = cases["recent"], cases["open"]
-    recent_id, old_id = int(recent["id"]), int(historical["id"])
+def _aging_baseline(snapshot, changing_experiments):
+    return {
+        "span_count": len(snapshot["spans"]),
+        "trace_count": len(snapshot["traces"]),
+        "unchanged_rollups": {
+            family: _digest(sorted(json.dumps(row, sort_keys=True, default=str) for row in rows.values()))
+            for family, rows in _joined_rollups(snapshot, exclude=changing_experiments).items()
+        },
+    }
+
+
+def _check_scheduled_aging(state, aging, ids, recent_id, old_id):
     recent_ms, old_ms = aging["recent_ms"], aging["historical_ms"]
     recent_day = utc_day(recent_ms)
     occurrence = _first_aging_occurrence(recent_ms)
@@ -734,7 +813,7 @@ def check_aging(test_context, aging):
     )
     name = _scheduled_aging_job(state, occurrence)
     _job_details(state, name, "aging-scheduled")
-    before = read_snapshot(connection, ids)
+    before = read_snapshot(state["database_connection"], ids)
     evidence("aging-before-completion", before)
     _expected_queue(before, {
         (recent_id, recent_day, "trace_metric"),
@@ -745,18 +824,34 @@ def check_aging(test_context, aging):
         key = (recent_id, recent_day, metric, "global", None, None)
         assert math.isclose(costs[key]["sum_value"], expected, rel_tol=1e-12, abs_tol=1e-12)
     assert all(key[0] not in {recent_id, old_id} for key in rollup_keys(before, "trace_metric"))
+    return _aging_baseline(before, {recent_id, old_id})
+
+
+def check_aging(test_context, aging, *, save_checkpoint):
+    state = test_context.trace_rollups_state
+    cases = aging["cases"]
+    ids = [fixture["id"] for fixture in cases.values()]
+    recent, historical = cases["recent"], cases["open"]
+    recent_id, old_id = int(recent["id"]), int(historical["id"])
+    recent_ms, old_ms = aging["recent_ms"], aging["historical_ms"]
+    if "before_completion" in aging:
+        baseline = aging["before_completion"]
+    else:
+        baseline = _check_scheduled_aging(state, aging, ids, recent_id, old_id)
+        # Once either trace is completed, the scheduled-run assertions can no longer be replayed.
+        save_checkpoint({**aging, "before_completion": baseline})
 
     recent_duration = _complete_open(recent)
     old_duration = _complete_open(historical)
-    _manual_job(test_context, "aging-completed")
-    after = read_snapshot(connection, ids)
-    assert len(after["spans"]) == len(before["spans"])
-    assert len(after["traces"]) == len(before["traces"])
-    assert _joined_rollups(after, exclude={recent_id, old_id}) == _joined_rollups(
-        before, exclude={recent_id, old_id}
+    before_day = _manual_job(test_context, "aging-completed")
+    after = read_snapshot(state["database_connection"], ids)
+    actual = _aging_baseline(after, {recent_id, old_id})
+    assert actual == baseline, (
+        f"Trace count, span count, or unrelated rollups changed during aging completion: "
+        f"expected {baseline}, got {actual}"
     )
     _expected_queue(after, set())
-    _check_rollup_snapshot(after, set(), "aging-final")
+    _check_rollup_snapshot(after, set(), "aging-final", before_day=before_day)
     _scalar_analytics(recent, recent_ms, _trace_metrics(2, (1000 + recent_duration) / 2) + [
         ("TRACES", "total_tokens", "SUM", 10),
         ("SPANS", "total_cost", "SUM", 0.03),
