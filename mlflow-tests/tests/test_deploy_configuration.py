@@ -123,6 +123,7 @@ def test_kind_operator_deployment_applies_mlflow_url_override(tmp_path: Path) ->
     deployer = object.__new__(_DEPLOY_MODULE.MLflowDeployer)
     deployer.args = SimpleNamespace(
         namespace="opendatahub",
+        mlflow_image="localhost/mlflow:test-runtime",
         mlflow_operator_image="localhost/mlflow-operator:test",
         mlflow_url="https://localhost:8444",
     )
@@ -139,7 +140,35 @@ def test_kind_operator_deployment_applies_mlflow_url_override(tmp_path: Path) ->
 
     deployer.deploy_mlflow_operator()
 
+    assert ("MLFLOW_IMAGE", "localhost/mlflow:test-runtime") in updates
     assert ("mlflow-url", "https://localhost:8444") in updates
+
+
+@pytest.mark.parametrize("mlflow_image", [None, ""])
+def test_kind_operator_deployment_preserves_image_when_not_overridden(
+    tmp_path: Path, mlflow_image: str | None
+) -> None:
+    deployer = object.__new__(_DEPLOY_MODULE.MLflowDeployer)
+    deployer.args = SimpleNamespace(
+        namespace="opendatahub",
+        mlflow_image=mlflow_image,
+        mlflow_operator_image="localhost/mlflow-operator:test",
+        mlflow_url="",
+    )
+    deployer.repo_root = tmp_path
+    updates = []
+    deployer.ci_test_infra_path = lambda *parts: tmp_path.joinpath(*parts)
+    deployer._set_env_file_value = (
+        lambda path, key, value, description=None: updates.append((key, value))
+    )
+    deployer.generate_tls_certificates = lambda: None
+    deployer.run_command = lambda *args, **kwargs: subprocess.CompletedProcess(
+        [], 0, "", ""
+    )
+
+    deployer.deploy_mlflow_operator()
+
+    assert all(key != "MLFLOW_IMAGE" for key, _ in updates)
 
 
 @pytest.mark.smoke

@@ -288,6 +288,11 @@ class MLflowDeployer:
             base_params_env, "MLFLOW_OPERATOR_IMAGE", self.args.mlflow_operator_image,
             f"Setting operator image to {self.args.mlflow_operator_image}",
         )
+        if self.args.mlflow_image:
+            self._set_env_file_value(
+                base_params_env, "MLFLOW_IMAGE", self.args.mlflow_image,
+                f"Setting configured MLflow image to {self.args.mlflow_image}",
+            )
         if self.args.mlflow_url:
             # The Kind overlay re-bakes this into the operator Deployment. Updating
             # the ConfigMap alone leaves MLFLOW_URL at the config/base placeholder.
