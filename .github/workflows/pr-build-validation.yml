@@ -57,6 +57,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install static parser dependency
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/sim-venv"
+          "$RUNNER_TEMP/sim-venv/bin/pip" install --disable-pip-version-check \
+            "pyyaml==${SIM_PYYAML_VERSION}"
+          echo "$RUNNER_TEMP/sim-venv/bin" >> "$GITHUB_PATH"
+
       - name: Evaluate skip condition
         id: check
         env:
@@ -76,9 +84,15 @@ jobs:
             echo "reason=manual dispatch" >> "$GITHUB_OUTPUT"
             echo "✅ Manual dispatch: validation will run"
           else
-            decision="$(python3 scripts/pr_build_scope.py --base-ref "$BASE_REF")"
-            printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
-            printf '%s\n' "$decision"
+            coverage="$(python3 scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF")"
+            if [[ "$coverage" == skip=true* ]]; then
+              printf '%s\n' "$coverage" >> "$GITHUB_OUTPUT"
+              printf '%s\n' "$coverage"
+            else
+              decision="$(python3 scripts/pr_build_scope.py --base-ref "$BASE_REF")"
+              printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
+              printf '%s\n' "$decision"
+            fi
           fi
 
   resolve-targets:

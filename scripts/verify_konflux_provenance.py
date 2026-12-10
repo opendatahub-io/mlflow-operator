@@ -102,8 +102,7 @@ def resolve_tag_digest(image_reference: str, skopeo: str) -> str:
 def fetch_attestation(
     image_repository: str, image_digest: str, skopeo: str
 ) -> dict[str, Any]:
-    digest_hex = image_digest.removeprefix("sha256:")
-    attestation_reference = f"{image_repository}:sha256-{digest_hex}.att"
+    attestation_reference = attestation_tag(image_repository, image_digest)
     with tempfile.TemporaryDirectory(prefix="konflux-attestation-") as temp_dir:
         run_command(
             [
@@ -155,6 +154,49 @@ def fetch_attestation(
     if not isinstance(envelope, dict):
         fail(f"{attestation_reference}: DSSE envelope is not a JSON object")
     return envelope
+
+
+def attestation_tag(image_repository: str, image_digest: str) -> str:
+    digest_hex = image_digest.removeprefix("sha256:")
+    return f"{image_repository}:sha256-{digest_hex}.att"
+
+
+def ensure_attestation_published(
+    image_repository: str, image_digest: str, skopeo: str
+) -> None:
+    reference = attestation_tag(image_repository, image_digest)
+    run_command(
+        [skopeo, "inspect", "--raw", f"docker://{reference}"],
+        not_ready=True,
+    )
+
+
+def attested_commit_sha(statement: dict[str, Any]) -> str:
+    predicate = require_mapping(statement.get("predicate"), "predicate")
+    invocation = require_mapping(predicate.get("invocation"), "predicate.invocation")
+    environment = require_mapping(
+        invocation.get("environment"), "invocation.environment"
+    )
+    annotations = require_mapping(
+        environment.get("annotations"), "invocation.environment.annotations"
+    )
+    return str(annotations.get("build.appstudio.redhat.com/commit_sha") or "")
+
+
+def reject_stale_mutable_tag(
+    image_reference: str,
+    statements: list[dict[str, Any]],
+    source_sha: str,
+) -> None:
+    attested = {attested_commit_sha(statement) for statement in statements}
+    if source_sha in attested:
+        return
+    previous = sorted(sha for sha in attested if SHA_RE.fullmatch(sha))
+    if previous:
+        fail_not_ready(
+            f"{image_reference} still resolves to attested revision(s) "
+            f"{previous}; waiting for {source_sha}"
+        )
 
 
 def decode_statement(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -461,9 +503,22 @@ def verify_role(
     if signature_verified:
         if not cosign:
             fail("--cosign-public-key requires a cosign executable")
+        ensure_attestation_published(str(target["imageRepository"]), digest, skopeo)
         envelopes = verify_with_cosign(
             image_by_digest, cosign_public_key, cosign
         )
+        if commit_tag is None:
+            statements: list[dict[str, Any]] = []
+            for item in envelopes:
+                try:
+                    statements.append(decode_statement(item))
+                except ProvenanceError:
+                    continue
+            reject_stale_mutable_tag(
+                image_reference,
+                statements,
+                source_sha,
+            )
         envelope, verified = select_verified_envelope(
             envelopes,
             target,
@@ -477,6 +532,8 @@ def verify_role(
     else:
         envelope = fetch_attestation(str(target["imageRepository"]), digest, skopeo)
         statement = decode_statement(envelope)
+        if commit_tag is None:
+            reject_stale_mutable_tag(image_reference, [statement], source_sha)
         verified = validate_statement(
             statement,
             target,

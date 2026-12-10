@@ -105,6 +105,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          OVERLAY: ${{ inputs.overlay }}
         run: |
           set -euo pipefail
           git remote add -- candidate "$SOURCE_REPOSITORY"
@@ -117,7 +118,7 @@ jobs:
           tree_sha="$(git rev-parse "$SOURCE_SHA:config")"
           mkdir -p "$RUNNER_TEMP/source"
           git archive --format=tar "$SOURCE_SHA" config | tar -xf - -C "$RUNNER_TEMP/source"
-          test -d "$RUNNER_TEMP/source/config/overlays/${{ inputs.overlay }}"
+          test -d "$RUNNER_TEMP/source/config/overlays/$OVERLAY"
           echo "tree_sha=$tree_sha" >> "$GITHUB_OUTPUT"
           echo "Fetched config tree $tree_sha from $SOURCE_SHA"
 

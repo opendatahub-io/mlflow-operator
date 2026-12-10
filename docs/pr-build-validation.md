@@ -61,6 +61,11 @@ The helper checks:
   and target-branch annotations must retain the same Tekton substitutions, and
   its target branch must match the workflow's `main`, `rhoai-*` or `release-*`
   branch filter.
+- A pull request whose base branch is not built by every discovered PR
+  PipelineRun skips validation instead of waiting for images that Konflux will
+  never publish. This keeps `main`-only PR builds working in ODH while RHDS
+  forks whose PipelineRuns also build `rhoai-*` or `release-*` still validate
+  those pull requests.
 - Every PipelineRun uses resolver `git`, the expected external pipeline path,
   and the pipeline's single non-hermetic `linux/x86_64` platform. A multi-arch
   change must be reflected here deliberately. The resolver URL is therefore
@@ -119,10 +124,13 @@ gap:
 1. Resolves the commit-templated `additional-tags` entry declared by each
    PipelineRun, replacing `{{revision}}` with the pull-request head SHA. If a
    fork omits `additional-tags`, the declared `output-image` is used only to
-   locate a digest; the attestation and resolved digest remain the trust roots.
+   locate a digest; while the mutable tag still points at an older attested
+   revision, the verifier keeps polling without accepting those claims, so the
+   attestation and resolved digest remain the trust roots.
 2. When a trusted public key is configured, runs Cosign and validates the DSSE
-   payload returned from Cosign's verified output. Without a key, reads the
-   `.att` OCI manifest and treats its claims as unauthenticated registry data.
+   payload returned from Cosign's verified output after first waiting for the
+   `.att` manifest to publish. Without a key, reads the `.att` OCI manifest and
+   treats its claims as unauthenticated registry data.
 3. Requires the resolved image digest to be an attestation subject and checks
    the attested commit SHA, source repository, PR number, target branch,
    `git-url`, `revision`, `output-image`, Dockerfile, context, hermetic mode,

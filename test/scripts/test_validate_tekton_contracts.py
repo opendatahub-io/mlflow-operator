@@ -23,6 +23,9 @@ assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
+UPSTREAM_REPOSITORY = "https://github.com/opendatahub-io/mlflow-operator"
+PIPELINE_PATH = "pipeline/multi-arch-container-build.yaml"
+
 
 class TektonSourceContractTest(unittest.TestCase):
     def setUp(self):
@@ -33,19 +36,86 @@ class TektonSourceContractTest(unittest.TestCase):
         shutil.copy2(
             REPO_ROOT / ".github/workflows/pr-build-validation.yml", workflow_dir
         )
-        shutil.copytree(REPO_ROOT / ".tekton", self.root / ".tekton")
-        shutil.copy2(REPO_ROOT / "Dockerfile", self.root / "Dockerfile")
+        tekton_dir = self.root / ".tekton"
+        tekton_dir.mkdir()
+        self._write_pipeline(
+            tekton_dir / "mlflow-operator-pull-request.yaml",
+            "mlflow-operator",
+            "Dockerfile",
+        )
+        self._write_pipeline(
+            tekton_dir / "mlflow-tests-pull-request.yaml",
+            "mlflow-tests",
+            "mlflow-tests/images/Dockerfile.konflux",
+        )
+        (self.root / "Dockerfile").write_text("FROM scratch\n")
         tests_dockerfile = self.root / "mlflow-tests/images/Dockerfile.konflux"
         tests_dockerfile.parent.mkdir(parents=True)
-        shutil.copy2(
-            REPO_ROOT / "mlflow-tests/images/Dockerfile.konflux", tests_dockerfile
-        )
+        tests_dockerfile.write_text("FROM scratch\n")
         self.original_root = MODULE.ROOT
         MODULE.ROOT = self.root
 
     def tearDown(self):
         MODULE.ROOT = self.original_root
         self.temp_dir.cleanup()
+
+    def _write_pipeline(
+        self,
+        path: Path,
+        image_name: str,
+        dockerfile: str,
+        *,
+        repository: str = UPSTREAM_REPOSITORY,
+        branch: str = "main",
+    ) -> None:
+        document = {
+            "apiVersion": "tekton.dev/v1",
+            "kind": "PipelineRun",
+            "metadata": {
+                "annotations": {
+                    "build.appstudio.openshift.io/repo": (
+                        f"{repository}?rev={{{{revision}}}}"
+                    ),
+                    "build.appstudio.redhat.com/commit_sha": "{{revision}}",
+                    "build.appstudio.redhat.com/target_branch": "{{target_branch}}",
+                    "build.appstudio.redhat.com/pull_request_number": (
+                        "{{pull_request_number}}"
+                    ),
+                    "pipelinesascode.tekton.dev/on-cel-expression": (
+                        'event == "pull_request" && '
+                        f'target_branch == "{branch}" && '
+                        f'target_url == "{repository}"'
+                    ),
+                }
+            },
+            "spec": {
+                "params": [
+                    {"name": "git-url", "value": "{{source_url}}"},
+                    {"name": "revision", "value": "{{revision}}"},
+                    {
+                        "name": "output-image",
+                        "value": f"quay.io/opendatahub/{image_name}:odh-pr",
+                    },
+                    {"name": "dockerfile", "value": dockerfile},
+                    {"name": "path-context", "value": "."},
+                    {"name": "additional-tags", "value": ["odh-pr-{{revision}}"]},
+                ],
+                "pipelineRef": {
+                    "resolver": "git",
+                    "params": [
+                        {
+                            "name": "url",
+                            "value": (
+                                "https://github.com/opendatahub-io/konflux-central.git"
+                            ),
+                        },
+                        {"name": "revision", "value": "main"},
+                        {"name": "pathInRepo", "value": PIPELINE_PATH},
+                    ],
+                },
+            },
+        }
+        path.write_text(yaml.safe_dump(document, sort_keys=False))
 
     def _pipeline_paths(self) -> tuple[Path, Path]:
         return (
@@ -116,6 +186,35 @@ class TektonSourceContractTest(unittest.TestCase):
         targets = MODULE.resolve_targets()
 
         self.assertEqual(set(targets), {"operator"})
+
+    def test_branch_coverage_requires_every_pipeline_run_to_trigger(self):
+        covered, _ = MODULE.branch_coverage("main")
+        self.assertTrue(covered)
+
+        covered, reason = MODULE.branch_coverage("release-1")
+        self.assertFalse(covered)
+        self.assertIn("mlflow-operator-pull-request.yaml", reason)
+
+    def test_branch_coverage_supports_operator_only_checkout(self):
+        self._pipeline_paths()[1].unlink()
+
+        covered, _ = MODULE.branch_coverage("main")
+
+        self.assertTrue(covered)
+
+    def test_go_require_versions_accepts_single_line_and_block_forms(self):
+        directives = MODULE.go_require_versions(
+            "module example.com/root\n\n"
+            "require example.com/api v1.2.3\n\n"
+            "require (\n"
+            "    example.com/other v0.9.0 // indirect\n"
+            ")\n"
+        )
+
+        self.assertEqual(
+            directives,
+            {"example.com/api": "v1.2.3", "example.com/other": "v0.9.0"},
+        )
 
     def test_rhds_repository_branch_and_pipeline_resolver_are_supported(self):
         repository = "https://github.com/red-hat-data-services/mlflow-operator"
@@ -207,6 +306,17 @@ class WorkflowSourceContractTest(unittest.TestCase):
                 )
         self.assertGreater(checkouts, 0)
 
+    def test_skip_evaluation_consults_pipeline_run_branch_coverage(self):
+        steps = {
+            step["name"]: step
+            for step in self.workflow["jobs"]["check-skip"]["steps"]
+        }
+
+        self.assertIn("branch-coverage", steps["Evaluate skip condition"]["run"])
+        self.assertIn(
+            "pyyaml", steps["Install static parser dependency"]["run"].lower()
+        )
+
     def test_openshift_evidence_stays_manual_and_environment_protected(self):
         workflow = yaml.safe_load(
             (REPO_ROOT / ".github/workflows/openshift-validation.yml").read_text()
@@ -227,6 +337,10 @@ class WorkflowSourceContractTest(unittest.TestCase):
             steps["Validate fixed inputs"]["run"],
             "./scripts/validate-openshift-inputs.sh",
         )
+        fetch = steps["Fetch only the candidate manifest tree"]
+        self.assertEqual(fetch["env"]["OVERLAY"], "${{ inputs.overlay }}")
+        self.assertIn('"$RUNNER_TEMP/source/config/overlays/$OVERLAY"', fetch["run"])
+        self.assertNotIn("${{ inputs.overlay }}", fetch["run"])
         self.assertEqual(workflow["env"]["TRUSTED_REGISTRY"], "${{ vars.TRUSTED_REGISTRY || 'quay.io/opendatahub' }}")
         self.assertEqual(triggers["workflow_dispatch"]["inputs"]["overlay"]["default"], "openshift")
 
@@ -298,7 +412,15 @@ class WorkflowSourceContractTest(unittest.TestCase):
             f"quay.io/opendatahub/mlflow@{digest}",
             "--render-only",
         ]
-        for extra in (["--storage-class", "Bad Class"], ["--overlay", "../rhoai"], ["--namespace", "-bad"]):
+        cases = (
+            (
+                ["--storage-class", "Bad Class"],
+                "--storage-class must be a DNS-1123 label",
+            ),
+            (["--overlay", "../rhoai"], "--overlay must be a DNS-1123 label"),
+            (["--namespace", "-bad"], "--namespace must be a DNS-1123 label"),
+        )
+        for extra, diagnostic in cases:
             with self.subTest(extra=extra):
                 completed = subprocess.run(
                     base + extra,
@@ -307,6 +429,47 @@ class WorkflowSourceContractTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(diagnostic, completed.stderr)
+
+    def test_render_only_failure_skips_cluster_diagnostics(self):
+        source_sha = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True
+        ).strip()
+        digest = "sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            marker = temp / "oc-called"
+            kustomize = temp / "kustomize"
+            kustomize.write_text("#!/usr/bin/env bash\nexit 1\n")
+            kustomize.chmod(0o755)
+            oc = temp / "oc"
+            oc.write_text(f"#!/usr/bin/env bash\necho called >> {marker!s}\nexit 1\n")
+            oc.chmod(0o755)
+
+            completed = subprocess.run(
+                [
+                    str(REPO_ROOT / "scripts/validate-openshift.sh"),
+                    "--source-sha",
+                    source_sha,
+                    "--operator-image",
+                    f"quay.io/opendatahub/mlflow-operator@{digest}",
+                    "--mlflow-image",
+                    f"quay.io/opendatahub/mlflow@{digest}",
+                    "--render-only",
+                    "--kustomize",
+                    str(kustomize),
+                    "--oc",
+                    str(oc),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            oc_called = marker.exists()
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertFalse(oc_called, "render-only failures must not contact a cluster")
+        self.assertNotIn("OpenShift diagnostics", completed.stderr)
 
     def test_manual_dispatch_does_not_require_pr_only_provenance(self):
         provenance = self.workflow["jobs"]["konflux-provenance"]

@@ -273,7 +273,7 @@ mlflow_pod=""
 cleanup() {
   local status=$?
   trap - EXIT
-  if [ "$status" -ne 0 ]; then
+  if [ "$status" -ne 0 ] && [ "$render_only" = false ]; then
     echo "=== OpenShift diagnostics (namespace $namespace) ===" >&2
     "$oc_bin" -n "$namespace" get deployment,pods,svc,servicemonitor,secret,configmap -o wide >&2 2>&1 || true
     "$oc_bin" get mlflowoperator default-mlflowoperator -o yaml >&2 2>&1 || true

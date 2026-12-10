@@ -193,6 +193,24 @@ class StatementTest(unittest.TestCase):
 
         self.assertEqual(calls, 1)
 
+    def test_retry_continues_while_the_attestation_is_not_ready(self):
+        calls = 0
+
+        def operation():
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise MODULE.ProvenanceNotReady("not published yet")
+            return {"ready": True}
+
+        with mock.patch.object(MODULE.time, "sleep"):
+            result = MODULE.retry(
+                operation, wait_seconds=10, poll_seconds=1, label="test"
+            )
+
+        self.assertEqual(result, {"ready": True})
+        self.assertEqual(calls, 3)
+
     def test_decoded_dsse_statement(self):
         self.assertEqual(
             MODULE.decode_statement(envelope())["subject"], statement()["subject"]
@@ -256,13 +274,27 @@ class StatementTest(unittest.TestCase):
         with self.assertRaises(MODULE.ProvenanceError):
             self._select([envelope(changed)])
 
+    @mock.patch.object(MODULE, "run_command")
+    def test_attestation_presence_uses_the_legacy_att_tag(self, run_command):
+        MODULE.ensure_attestation_published(IMAGE_REPOSITORY, IMAGE_DIGEST, "/tmp/skopeo")
+
+        arguments = run_command.call_args.args[0]
+        self.assertEqual(arguments[:3], ["/tmp/skopeo", "inspect", "--raw"])
+        self.assertIn(":sha256-" + "b" * 64 + ".att", arguments[3])
+        self.assertTrue(run_command.call_args.kwargs["not_ready"])
+
     @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
     @mock.patch.object(MODULE, "fetch_attestation")
+    @mock.patch.object(MODULE, "ensure_attestation_published")
     @mock.patch.object(
         MODULE, "verify_with_cosign", return_value=[envelope()]
     )
     def test_verify_role_uses_the_cosign_verified_payload(
-        self, verify_with_cosign, fetch_attestation, resolve_tag_digest
+        self,
+        verify_with_cosign,
+        ensure_attestation_published,
+        fetch_attestation,
+        resolve_tag_digest,
     ):
         result = MODULE.verify_role(
             "operator",
@@ -278,6 +310,9 @@ class StatementTest(unittest.TestCase):
         )
 
         verify_with_cosign.assert_called_once()
+        ensure_attestation_published.assert_called_once_with(
+            IMAGE_REPOSITORY, IMAGE_DIGEST, "/tmp/skopeo"
+        )
         fetch_attestation.assert_not_called()
         resolve_tag_digest.assert_called_once()
         self.assertTrue(result["signatureCryptographicallyVerified"])
@@ -333,6 +368,75 @@ class StatementTest(unittest.TestCase):
 
         resolve_tag_digest.assert_called_once_with(TARGET["image"], "/tmp/skopeo")
         fetch_attestation.assert_called_once()
+
+    @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
+    @mock.patch.object(MODULE, "fetch_attestation")
+    def test_verify_role_without_commit_tag_waits_for_a_stale_output_image(
+        self, fetch_attestation, resolve_tag_digest
+    ):
+        target = dict(TARGET)
+        target["commitTag"] = None
+        old_sha = "e" * 40
+        old = statement()
+        old["predicate"]["invocation"]["environment"]["annotations"][
+            "build.appstudio.redhat.com/commit_sha"
+        ] = old_sha
+        old["predicate"]["invocation"]["parameters"]["revision"] = old_sha
+        old["predicate"]["invocation"]["parameters"]["additional-tags"] = [
+            f"odh-pr-{old_sha}"
+        ]
+        fetch_attestation.return_value = envelope(old)
+
+        with self.assertRaisesRegex(
+            MODULE.ProvenanceNotReady, "still resolves to attested revision"
+        ):
+            MODULE.verify_role(
+                "operator",
+                target,
+                SOURCE_SHA,
+                SOURCE_REPOSITORY,
+                REPOSITORY,
+                "main",
+                290,
+                "/tmp/skopeo",
+                None,
+                None,
+            )
+
+    @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
+    @mock.patch.object(MODULE, "ensure_attestation_published")
+    @mock.patch.object(MODULE, "verify_with_cosign")
+    def test_signed_verification_waits_for_a_stale_output_image(
+        self, verify_with_cosign, ensure_attestation_published, resolve_tag_digest
+    ):
+        target = dict(TARGET)
+        target["commitTag"] = None
+        old_sha = "e" * 40
+        old = statement()
+        old["predicate"]["invocation"]["environment"]["annotations"][
+            "build.appstudio.redhat.com/commit_sha"
+        ] = old_sha
+        verify_with_cosign.return_value = [envelope(old)]
+
+        with self.assertRaisesRegex(
+            MODULE.ProvenanceNotReady, "still resolves to attested revision"
+        ):
+            MODULE.verify_role(
+                "operator",
+                target,
+                SOURCE_SHA,
+                SOURCE_REPOSITORY,
+                REPOSITORY,
+                "main",
+                290,
+                "/tmp/skopeo",
+                "/tmp/cosign",
+                "/tmp/cosign.pub",
+            )
+
+        ensure_attestation_published.assert_called_once_with(
+            IMAGE_REPOSITORY, IMAGE_DIGEST, "/tmp/skopeo"
+        )
 
 
 if __name__ == "__main__":

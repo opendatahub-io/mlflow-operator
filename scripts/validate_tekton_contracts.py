@@ -146,12 +146,10 @@ def assert_pull_request_trigger(
     if "||" in normalized:
         fail(f"{relative}: pull_request CEL trigger must not use an OR expression")
     event = re.search(r'\bevent\s*==\s*"([^"]+)"', normalized)
-    target_branch = re.search(r'\btarget_branch\s*==\s*"([^"]+)"', normalized)
     target_url = re.search(r'\btarget_url\s*==\s*"([^"]+)"', normalized)
     if not event or event.group(1) != "pull_request":
         fail(f"{relative}: pull_request CEL trigger must require event == 'pull_request'")
-    if not target_branch:
-        fail(f"{relative}: pull_request CEL trigger must select target_branch")
+    branch = pull_request_target_branch(relative, document)
     if not target_url:
         fail(f"{relative}: pull_request CEL trigger must select target_url")
     expected_url = canonical_github_repository_url(repository_url)
@@ -161,7 +159,6 @@ def assert_pull_request_trigger(
             f"{relative}: pull_request CEL target_url is {actual_url!r}; "
             f"expected the PipelineRun repository {expected_url!r}"
         )
-    branch = target_branch.group(1)
     if branch_patterns and not any(
         fnmatch.fnmatchcase(branch, pattern) for pattern in branch_patterns
     ):
@@ -169,6 +166,41 @@ def assert_pull_request_trigger(
             f"{relative}: target branch {branch!r} is not accepted by "
             f"{WORKFLOW_PATH} branch filters {branch_patterns!r}"
         )
+
+
+def pull_request_target_branch(relative: str, document: dict[str, Any]) -> str:
+    annotations = (document.get("metadata") or {}).get("annotations") or {}
+    expression = annotations.get("pipelinesascode.tekton.dev/on-cel-expression")
+    if not isinstance(expression, str):
+        fail(f"{relative}: pull_request CEL trigger is missing")
+    normalized = " ".join(expression.split())
+    if "||" in normalized:
+        fail(f"{relative}: pull_request CEL trigger must not use an OR expression")
+    target_branch = re.search(r'\btarget_branch\s*==\s*"([^"]+)"', normalized)
+    if not target_branch:
+        fail(f"{relative}: pull_request CEL trigger must select target_branch")
+    return target_branch.group(1)
+
+
+def branch_coverage(base_ref: str) -> tuple[bool, str]:
+    files = sorted(ROOT.glob(TEKTON_GLOB))
+    if not files:
+        fail(f"no Konflux PR PipelineRuns matched {TEKTON_GLOB}")
+    not_covered: list[str] = []
+    for path in files:
+        relative = str(path.relative_to(ROOT))
+        document = load_yaml(relative)
+        if document.get("kind") != "PipelineRun":
+            continue
+        branch = pull_request_target_branch(relative, document)
+        if not fnmatch.fnmatchcase(base_ref, branch):
+            not_covered.append(f"{relative} (targets {branch!r})")
+    if not_covered:
+        return False, (
+            f"base branch {base_ref!r} is not built by the Konflux PR "
+            f"PipelineRuns: {', '.join(not_covered)}"
+        )
+    return True, f"Konflux PR PipelineRuns build base branch {base_ref!r}"
 
 
 def param_has_value(value: Any) -> bool:
@@ -907,6 +939,18 @@ def version_tuple(value: str) -> tuple[int, int, int]:
     return parts[0], parts[1], parts[2]
 
 
+def go_require_versions(text: str) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for block in re.finditer(r"(?ms)^require\s*\((.*?)^\)", text):
+        for line in block.group(1).splitlines():
+            match = re.match(r"\s*(\S+)\s+(v\S+)", line)
+            if match:
+                versions[match.group(1)] = match.group(2)
+    for match in re.finditer(r"(?m)^require\s+(\S+)\s+(v\S+)", text):
+        versions[match.group(1)] = match.group(2)
+    return versions
+
+
 def assert_modules(operator_dockerfile: str) -> None:
     root_module, root_go = go_directive("go.mod")
     api_module, api_go = go_directive("api/go.mod")
@@ -917,10 +961,8 @@ def assert_modules(operator_dockerfile: str) -> None:
             f"submodule {expected_api_module!r}"
         )
     root_go_mod = read_text("go.mod")
-    if not re.search(
-        rf"(?m)^require\s+{re.escape(api_module)}\s+v\S+(?:\s+//.*)?$",
-        root_go_mod,
-    ):
+    requirements = go_require_versions(root_go_mod)
+    if api_module not in requirements:
         fail(f"go.mod: expected a require directive for {api_module!r}")
     replace = re.search(
         rf"(?m)^replace\s+{re.escape(api_module)}\s+=>\s+\./api\s*$",
@@ -1260,9 +1302,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("targets", "target-env", "go-version", "static"),
+        choices=("targets", "target-env", "go-version", "branch-coverage", "static"),
     )
     parser.add_argument("role", nargs="?")
+    parser.add_argument("--base-ref")
     args = parser.parse_args()
 
     if args.command == "targets":
@@ -1273,6 +1316,12 @@ def main() -> None:
         emit_target_env(args.role)
     elif args.command == "go-version":
         print(builder_go_version())
+    elif args.command == "branch-coverage":
+        if not args.base_ref:
+            fail("branch-coverage requires --base-ref")
+        covered, reason = branch_coverage(args.base_ref)
+        print(f"skip={'false' if covered else 'true'}")
+        print(f"reason={reason}")
     elif args.command == "static":
         run_static()
 
