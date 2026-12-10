@@ -65,9 +65,14 @@ def run_command(arguments: list[str], *, not_ready: bool = False) -> bytes:
             arguments,
             check=False,
             capture_output=True,
+            timeout=300,
         )
     except FileNotFoundError as exc:
         fail(f"required command is not installed: {arguments[0]}")
+    except subprocess.TimeoutExpired as exc:
+        fail_not_ready(
+            f"command timed out after {exc.timeout}s: {' '.join(arguments)}"
+        )
     if completed.returncode != 0:
         stderr = completed.stderr.decode("utf-8", errors="replace").strip()
         message = (
@@ -328,9 +333,15 @@ def validate_statement(
     assert_equal(
         "build-platforms", target["platforms"], params.get("build-platforms")
     )
-    expected_commit_tag = str(target["commitTag"]).replace("{{revision}}", source_sha)
+    commit_tag = target.get("commitTag")
+    expected_commit_tag = (
+        str(commit_tag).replace("{{revision}}", source_sha) if commit_tag else None
+    )
     additional_tags = params.get("additional-tags")
-    if not isinstance(additional_tags, list) or expected_commit_tag not in additional_tags:
+    if expected_commit_tag is not None and (
+        not isinstance(additional_tags, list)
+        or expected_commit_tag not in additional_tags
+    ):
         fail(
             f"attestation is missing the commit-addressed tag {expected_commit_tag!r}: "
             f"{additional_tags!r}"
@@ -438,8 +449,12 @@ def verify_role(
     cosign: str | None,
     cosign_public_key: str | None,
 ) -> dict[str, Any]:
-    tag = str(target["commitTag"]).replace("{{revision}}", source_sha)
-    image_reference = f"{target['imageRepository']}:{tag}"
+    commit_tag = target.get("commitTag")
+    if commit_tag:
+        tag = str(commit_tag).replace("{{revision}}", source_sha)
+        image_reference = f"{target['imageRepository']}:{tag}"
+    else:
+        image_reference = str(target["image"])
     digest = resolve_tag_digest(image_reference, skopeo)
     image_by_digest = f"{target['imageRepository']}@{digest}"
     signature_verified = bool(cosign_public_key)
@@ -538,6 +553,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--source-repository", required=True)
     parser.add_argument("--repository", required=True)
+    parser.add_argument("--base-ref")
     parser.add_argument("--pull-request", type=int)
     parser.add_argument("--wait-seconds", type=int, default=0)
     parser.add_argument("--poll-seconds", type=int, default=30)
@@ -563,7 +579,7 @@ def main() -> int:
 
     try:
         targets = contracts.resolve_targets()
-        base_ref = contracts.workflow_base_branch()
+        base_ref = args.base_ref or os.environ.get("GITHUB_BASE_REF") or "main"
         roles = sorted(targets) if args.all else [args.role]
         results: dict[str, Any] = {}
         for role in roles:

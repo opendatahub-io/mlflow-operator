@@ -41,8 +41,16 @@ on:
         required: false
         default: ''
         type: string
+      overlay:
+        description: Kustomize overlay name under config/overlays
+        required: true
+        default: openshift
+        type: string
 
 permissions: {}
+
+env:
+  TRUSTED_REGISTRY: ${{ vars.TRUSTED_REGISTRY || 'quay.io/opendatahub' }}
 
 concurrency:
   group: openshift-validation-evidence
@@ -78,31 +86,11 @@ jobs:
           OPERATOR_IMAGE: ${{ inputs.operator_image }}
           TESTS_IMAGE: ${{ inputs.tests_image }}
           MLFLOW_IMAGE: ${{ inputs.mlflow_image }}
-        run: |
-          set -euo pipefail
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "source_sha must be 40 lowercase hex characters" >&2
-            exit 1
-          }
-          [[ "$SOURCE_REPOSITORY" =~ ^https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*(\.git)?$ ]] || {
-            echo "source_repository must be a GitHub HTTPS repository URL" >&2
-            exit 1
-          }
-
-          validate_image() {
-            local name="$1" value="$2" pattern="$3"
-            [[ "$value" =~ $pattern ]] || {
-              echo "$name must use its fixed Quay repository and a lowercase sha256 digest" >&2
-              exit 1
-            }
-          }
-
-          validate_image operator_image "$OPERATOR_IMAGE" \
-            '^quay\.io/opendatahub/mlflow-operator@sha256:[0-9a-f]{64}$'
-          validate_image tests_image "$TESTS_IMAGE" \
-            '^quay\.io/opendatahub/mlflow-tests@sha256:[0-9a-f]{64}$'
-          validate_image mlflow_image "$MLFLOW_IMAGE" \
-            '^quay\.io/opendatahub/mlflow@sha256:[0-9a-f]{64}$'
+          EXPECTED_API_SERVER: ${{ inputs.expected_api_server }}
+          NAMESPACE: mlflow-pr-${{ inputs.source_sha }}-${{ github.run_id }}
+          STORAGE_CLASS: ${{ inputs.storage_class }}
+          OVERLAY: ${{ inputs.overlay }}
+        run: ./scripts/validate-openshift-inputs.sh
 
       - name: Install manifest parser
         run: |
@@ -129,7 +117,7 @@ jobs:
           tree_sha="$(git rev-parse "$SOURCE_SHA:config")"
           mkdir -p "$RUNNER_TEMP/source"
           git archive --format=tar "$SOURCE_SHA" config | tar -xf - -C "$RUNNER_TEMP/source"
-          test -d "$RUNNER_TEMP/source/config/overlays/openshift"
+          test -d "$RUNNER_TEMP/source/config/overlays/${{ inputs.overlay }}"
           echo "tree_sha=$tree_sha" >> "$GITHUB_OUTPUT"
           echo "Fetched config tree $tree_sha from $SOURCE_SHA"
 
@@ -157,6 +145,8 @@ jobs:
           MLFLOW_IMAGE: ${{ inputs.mlflow_image }}
           EXPECTED_API_SERVER: ${{ inputs.expected_api_server }}
           STORAGE_CLASS: ${{ inputs.storage_class }}
+          OVERLAY: ${{ inputs.overlay }}
+          NAMESPACE: mlflow-pr-${{ inputs.source_sha }}-${{ github.run_id }}
           SOURCE_TREE_SHA: ${{ steps.manifests.outputs.tree_sha }}
         run: |
           set -euo pipefail
@@ -168,7 +158,8 @@ jobs:
             --tests-image "$TESTS_IMAGE"
             --mlflow-image "$MLFLOW_IMAGE"
             --expected-api-server "$EXPECTED_API_SERVER"
-            --namespace "mlflow-pr-${SOURCE_SHA:0:12}-${GITHUB_RUN_ID}"
+            --overlay "$OVERLAY"
+            --namespace "$NAMESPACE"
             --evidence-file "$RUNNER_TEMP/openshift-evidence.json"
           )
           if [ -n "$STORAGE_CLASS" ]; then

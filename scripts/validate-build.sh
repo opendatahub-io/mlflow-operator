@@ -42,6 +42,12 @@ assert_nonempty_eq() {
   ok "$label=$actual"
 }
 
+assert_digest_ref() {
+  local label="$1" value="$2"
+  [[ "$value" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || \
+    die "$label must be pinned by an immutable sha256 digest: '${value:-<empty>}'"
+}
+
 load_target() {
   local role="$1" assignment key value output
   # Resolve the complete target object from Tekton. Workflow-level env is only
@@ -296,6 +302,8 @@ run_operator_integration() (
   local tls_crt="$ROOT/.github/test-infra/overlays/kind/tls.crt"
   local tls_key="$ROOT/.github/test-infra/overlays/kind/tls.key"
   local tls_snapshot_ready=false tls_crt_preexisting=false tls_key_preexisting=false
+
+  assert_digest_ref "MLFLOW_IMAGE" "$mlflow_image"
 
   # shellcheck disable=SC2329  # invoked from the EXIT trap
   dump_diagnostics() {

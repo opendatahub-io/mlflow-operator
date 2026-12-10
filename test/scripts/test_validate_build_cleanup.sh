@@ -49,7 +49,7 @@ set +e
 PATH="$TMP_DIR/bin" \
   OPERATOR_IMAGE=localhost/mlflow-operator:test \
   KIND_CLUSTER_NAME=mlflow-cleanup-test \
-  MLFLOW_IMAGE=localhost/mlflow:test \
+  MLFLOW_IMAGE=localhost/mlflow@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
   /bin/bash "$ROOT/scripts/validate-build.sh" operator >"$TMP_DIR/output" 2>&1
 status=$?
 set -e

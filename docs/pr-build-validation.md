@@ -14,7 +14,10 @@ contracts those suites do not cover.
 The workflow resolves these values from `.tekton/*pull-request.yaml` on every
 run. Dockerfile paths are resolved relative to the Tekton `path-context` and
 then passed repo-relative to Docker, so neither the workflow nor the static
-checks hardcode a file name.
+checks hardcode a file name, repository, branch or Konflux pipeline URL. Roles
+come from the image repository name, so a fork may use its own registry path.
+The tests target is optional; a repository with one combined operator
+PipelineRun skips the tests-image job instead of failing target resolution.
 
 | Target | PipelineRun | Image | Dockerfile | Context | Hermetic | Platforms |
 |---|---|---|---|---|---|---|
@@ -31,12 +34,12 @@ simulator maps that to Docker's `linux/amd64`.
 | Job | What it proves |
 |---|---|
 | `Check Skip Condition` | Skips only when every changed path is known documentation. Unclassified paths run, and PR metadata cannot override the decision. |
-| `Resolve Konflux Targets` | Parses both PR PipelineRuns and exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
+| `Resolve Konflux Targets` | Parses every PR PipelineRun, maps the available operator/tests roles, and exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
 | `Static Build Contracts` | Tekton inputs, COPY sources, image content/entrypoint contracts, Go module alignment, supported-version alignment, ServiceMonitor scheme, generator delegation and Kind prerequisites. |
 | `Hermetic Build Preflight` | Populates one isolated module cache, then builds root `cmd/main.go` and the `api` module with `GOPROXY=off`. |
 | `Build and Validate Operator Image` | Builds the exact Tekton operator target, runs `/manager --help`, checks `/charts/mlflow`, and uploads the image artifact. |
 | `Build and Validate MLflow Tests Image` | Builds the exact Tekton tests target, checks the entrypoint syntax, assets, tools, baked `MLFLOW_TEST_SUPPORTED_VERSION`, and the locked MLflow version. |
-| `Verify Konflux Image Provenance` | Resolves each commit-addressed `odh-pr-<sha>` tag, fetches its registry attestation, and proves the attested source SHA, repository, PR, branch and build inputs match the checked-out PR head. |
+| `Verify Konflux Image Provenance` | Resolves each PipelineRun's commit-templated tag (or output image when no extra tag is declared), fetches its registry attestation, and proves the attested source SHA, repository, PR, branch and build inputs match the checked-out PR head. |
 | `Operator Integration (Kind)` | Deploys the PR-built operator, enables the module controller, applies `MLflowOperator` and the repo MLflow sample, and asserts readiness plus both ServiceMonitors. |
 | `Build Validation Summary` | Fails if skip evaluation failed, if any required PR validation job did not run, or if a skipped job did not skip cleanly. Manual runs expect PR-only provenance to skip. This is the candidate required check, but only after the OpenShift evidence run below. |
 
@@ -53,12 +56,15 @@ The helper checks:
 - Every PR PipelineRun has non-empty `output-image`, `dockerfile`, and
   `path-context`; the Dockerfile exists under that context and does not escape
   the repository. The resolved path is used by every later Dockerfile check.
-- Both PR PipelineRuns keep `git-url: '{{source_url}}'` and
-  `revision: '{{revision}}'`. Their source-repository, commit-SHA and target
-  branch annotations must retain the same Tekton substitutions.
-- Both PipelineRuns use the expected external pipeline and resolve to the
-  pipeline's single non-hermetic `linux/x86_64` platform. A multi-arch change
-  must be reflected here deliberately.
+- Every PR PipelineRun keeps `git-url: '{{source_url}}'` and
+  `revision: '{{revision}}'`. Its repository-derived CEL trigger, commit-SHA
+  and target-branch annotations must retain the same Tekton substitutions, and
+  its target branch must match the workflow's `main`, `rhoai-*` or `release-*`
+  branch filter.
+- Every PipelineRun uses resolver `git`, the expected external pipeline path,
+  and the pipeline's single non-hermetic `linux/x86_64` platform. A multi-arch
+  change must be reflected here deliberately. The resolver URL is therefore
+  allowed to differ between ODH and RHDS.
 - Every local `COPY`/`ADD` source, including Dockerfile JSON-array operands,
   exists under the Tekton context; globs cannot escape it. `COPY --from=...`
   sources are checked by the image-content assertions instead.
@@ -75,9 +81,10 @@ The helper checks:
   runs as UID 1001, installs with `uv sync --locked`, bakes
   `MLFLOW_TEST_SUPPORTED_VERSION` into `BASH_ENV`, and copies the test assets,
   deploy helper and test-infra it needs.
-- The root and `api` modules align with the builder Go version parsed from the
-  resolved operator Dockerfile, the local `replace` directive exists, and both
-  `go.sum` files are present.
+- The root and `api` modules are parsed from their `go.mod` files, the API
+  submodule is required and replaced with `./api`, both align with the builder
+  Go version parsed from the resolved operator Dockerfile, and both `go.sum`
+  files are present.
 - `config/component_metadata.yaml`, the Makefile, both Dockerfiles,
   `mlflow-tests/uv.lock`, and the current `pre_upgrade`/`post_upgrade` test
   files agree on the supported MLflow minor version.
@@ -109,8 +116,10 @@ The static check proves the PipelineRun files ask Tekton to build
 the registry were built from the same commit. The provenance job closes that
 gap:
 
-1. Resolves the immutable `odh-pr-<pull-request-head-sha>` tag for both the
-   operator and tests repositories. The mutable `odh-pr` tag is never used.
+1. Resolves the commit-templated `additional-tags` entry declared by each
+   PipelineRun, replacing `{{revision}}` with the pull-request head SHA. If a
+   fork omits `additional-tags`, the declared `output-image` is used only to
+   locate a digest; the attestation and resolved digest remain the trust roots.
 2. When a trusted public key is configured, runs Cosign and validates the DSSE
    payload returned from Cosign's verified output. Without a key, reads the
    `.att` OCI manifest and treats its claims as unauthenticated registry data.
@@ -118,7 +127,7 @@ gap:
    the attested commit SHA, source repository, PR number, target branch,
    `git-url`, `revision`, `output-image`, Dockerfile, context, hermetic mode,
    platforms and commit-addressed tag.
-4. Writes `konflux-provenance.json` with both image references, digests,
+4. Writes `konflux-provenance.json` with the available image references, digests,
    `provenanceClaimsVerified`, and `verificationSource`, then uploads it as a
    30-day artifact. The summary job fails if this job fails.
 
@@ -157,13 +166,25 @@ The workflow requires:
 
 - the exact 40-character candidate source SHA and a GitHub HTTPS repository URL;
 - the candidate operator, Konflux tests image and intended MLflow image, each
-  pinned by `@sha256` digest in its fixed `quay.io/opendatahub` repository;
+  pinned by `@sha256` digest under the repository variable `TRUSTED_REGISTRY`
+  (default `quay.io/opendatahub`);
+- the production overlay name under `config/overlays` (default `openshift`);
 - the exact `oc whoami --show-server` value for a disposable cluster; and
 - optionally a StorageClass for the MLflow PVC.
 
+The workflow and `validate-openshift.sh` reject a namespace, overlay or
+storage-class value that is not a DNS-1123 label before rendering or applying
+manifests. The input allowlists live in `scripts/validate-openshift-inputs.sh`
+and are exercised by the static-contract test suite.
+
+Repository variables keep environment-specific values out of synced workflow
+files: `MLFLOW_IMAGE` can override the digest-pinned ODH fallback for the Kind
+job, `TRUSTED_REGISTRY` optionally restricts evidence images to one registry,
+and `KONFLUX_COSIGN_PUBLIC_KEY` enables cryptographic attestation verification.
+
 It checks out trusted validation code from the default branch, fetches only the
-candidate `config/` tree, verifies the source tree SHA, renders the production
-OpenShift overlay with the supplied digests, deploys it, waits for both
+candidate `config/` tree, verifies the source tree SHA, renders the selected
+production overlay with the supplied digests, deploys it, waits for both
 operators and the MLflow workload, checks both service-ca certificates against
 `openshift-service-ca.crt`, and asserts both ServiceMonitors. It records the
 source SHA, manifest tree SHA, cluster versions, every tested image digest and
@@ -273,18 +294,23 @@ The following commands and results were run in this working tree:
 
 ```text
 python3 -m py_compile scripts/validate_tekton_contracts.py      PASS
+python3 -m py_compile scripts/assert_openshift_manifests.py     PASS
 python3 -m py_compile scripts/pr_build_scope.py                 PASS
 python3 -m py_compile scripts/verify_konflux_provenance.py      PASS
 bash -n scripts/validate-build.sh                               PASS
+bash -n scripts/validate-openshift-inputs.sh                    PASS
 bash -n scripts/validate-openshift.sh                           PASS
 shellcheck scripts/validate-build.sh                            PASS
+shellcheck scripts/validate-openshift-inputs.sh                 PASS
 shellcheck scripts/validate-openshift.sh                        PASS
 actionlint .github/workflows/pr-build-validation.yml            PASS
 actionlint .github/workflows/openshift-validation.yml           PASS
 ./scripts/validate-build.sh static                              PASS
 python3 test/scripts/test_pr_build_scope.py                     PASS
+python3 test/scripts/test_assert_openshift_manifests.py         PASS
 python3 test/scripts/test_validate_tekton_contracts.py          PASS
 python3 test/scripts/test_verify_konflux_provenance.py          PASS
+test/scripts/test_summarize_pr_build.sh                         PASS
 test/scripts/test_validate_build_cleanup.sh                     PASS
 
 scripts/validate-openshift.sh ... --render-only                 PASS
@@ -374,14 +400,17 @@ with `git diff` afterward; no injection remains.
 | Skip scope | Classified a Dockerfile or `Dockerfile.dockerignore` change alongside documentation | Validation remains required; PR title and labels are not inputs to the decision |
 | TLS cleanup | Ran operator validation without `kubectl` after creating disposable TLS files | Non-zero exit; both pre-existing files remain byte-for-byte identical |
 
-The summary job was executed directly from the workflow YAML in six cases:
-all-success, deliberate skip, leaky skip, gate failure, empty skip decision,
-and a failed validation. The exit statuses were `0, 0, 1, 1, 1, 1` as expected.
+The extracted summary script is exercised for all-success, documentation-only
+skip, leaky skip, failed static gate, empty skip decision, failed provenance,
+manual dispatch, a repository without a tests target, and an unexpected tests
+result.
 
 ## Local Usage
 
 Requirements: Python 3.11 or newer (the contract parser imports `tomllib`) and
-a Go release matching the builder for the hermetic and image-smoke checks.
+a Go release matching the builder for the hermetic and image-smoke checks. The
+Kind phase also needs the repository's digest-pinned `MLFLOW_IMAGE` variable;
+the export below is the current ODH value.
 
 ```bash
 python3.11 -m venv .venv-sim

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Produce OpenShift service-CA/TLS evidence for the exact PR candidate.
 #
-# This deliberately runs against the production OpenShift overlay, not the
-# Kind overlay. Use a disposable cluster: the overlay installs cluster-scoped
-# CRDs and RBAC in addition to the validation namespace.
+# This deliberately runs against a production overlay, not the Kind overlay.
+# Use a disposable cluster: production overlays install cluster-scoped CRDs and
+# RBAC in addition to the validation namespace.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,6 +35,7 @@ Optional:
   --tests-image REF             Konflux tests image pinned by @sha256 digest
   --manifests-dir DIR           Tree extracted from --source-sha (default: repo root)
   --manifest-tree-sha SHA       `git rev-parse <source-sha>:config` for the archive
+  --overlay NAME                Overlay under config/overlays (default: openshift)
   --namespace NAME              Validation namespace (default: mlflow-pr-<sha12>)
   --evidence-file PATH          Evidence JSON path (default: ./openshift-evidence-<sha>.json)
   --storage-class NAME          StorageClass for the MLflow PVC
@@ -64,6 +65,14 @@ assert_digest_ref() {
   local label="$1" value="$2"
   [[ "$value" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || \
     die "$label must be pinned by an immutable sha256 digest: '$value'"
+}
+
+assert_dns1123_label() {
+  local label="$1" value="$2"
+  if [ "${#value}" -gt 63 ] || \
+    [[ ! "$value" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
+    die "$label must be a DNS-1123 label (1-63 lowercase alphanumeric or '-' characters): '$value'"
+  fi
 }
 
 wait_until() {
@@ -98,54 +107,6 @@ else:
     lines.append(f"{prefix}{value}")
 path.write_text("\n".join(lines) + "\n")
 PY
-}
-
-assert_rendered_manifests() {
-  local rendered="$1" operator_image="$2" mlflow_image="$3"
-  python3 - "$rendered" "$operator_image" "$mlflow_image" <<'PY'
-import sys
-from pathlib import Path
-import yaml
-
-path = Path(sys.argv[1])
-operator_image, mlflow_image = sys.argv[2], sys.argv[3]
-documents = [item for item in yaml.safe_load_all(path.read_text()) if item]
-deployment = next(
-    item for item in documents
-    if item.get("kind") == "Deployment"
-    and item.get("metadata", {}).get("name") == "mlflow-operator-controller-manager"
-)
-containers = deployment["spec"]["template"]["spec"]["containers"]
-manager = next(item for item in containers if item.get("name") == "manager")
-if manager.get("image") != operator_image:
-    raise SystemExit(
-        f"rendered operator image mismatch: expected {operator_image}, got {manager.get('image')}"
-    )
-environment = {
-    item.get("name"): item.get("value") for item in manager.get("env", []) if isinstance(item, dict)
-}
-if environment.get("MLFLOW_IMAGE") != mlflow_image:
-    raise SystemExit(
-        "rendered MLFLOW_IMAGE mismatch: "
-        f"expected {mlflow_image}, got {environment.get('MLFLOW_IMAGE')}"
-    )
-if "ENABLE_MLFLOW_OPERATOR_MODULE_CONTROLLER" not in environment:
-    raise SystemExit("rendered operator is missing the module-controller toggle")
-required_crds = {
-    "mlflowoperators.components.platform.opendatahub.io",
-    "mlflows.mlflow.opendatahub.io",
-}
-found_crds = {
-    item.get("metadata", {}).get("name")
-    for item in documents
-    if item.get("kind") == "CustomResourceDefinition"
-}
-missing = required_crds - found_crds
-if missing:
-    raise SystemExit(f"rendered overlay is missing CRDs: {sorted(missing)}")
-print("rendered OpenShift overlay carries the candidate operator and MLflow digest")
-PY
-  ok "rendered OpenShift overlay uses exactly the supplied image digests"
 }
 
 secret_file() {
@@ -214,6 +175,7 @@ manifests_dir=""
 namespace=""
 evidence_file=""
 storage_class=""
+overlay="openshift"
 kustomize_bin="kustomize"
 oc_bin="oc"
 keep_resources=false
@@ -231,6 +193,7 @@ while [ "$#" -gt 0 ]; do
     --namespace) namespace="${2:?missing value}"; shift 2 ;;
     --evidence-file) evidence_file="${2:?missing value}"; shift 2 ;;
     --storage-class) storage_class="${2:?missing value}"; shift 2 ;;
+    --overlay) overlay="${2:?missing value}"; shift 2 ;;
     --kustomize) kustomize_bin="${2:?missing value}"; shift 2 ;;
     --oc) oc_bin="${2:?missing value}"; shift 2 ;;
     --render-only) render_only=true; shift ;;
@@ -258,6 +221,11 @@ fi
 manifests_dir="${manifests_dir:-$ROOT}"
 namespace="${namespace:-mlflow-pr-${source_sha:0:12}}"
 evidence_file="${evidence_file:-$ROOT/openshift-evidence-${source_sha}.json}"
+assert_dns1123_label "--namespace" "$namespace"
+assert_dns1123_label "--overlay" "$overlay"
+if [ -n "$storage_class" ]; then
+  assert_dns1123_label "--storage-class" "$storage_class"
+fi
 
 require_command python3
 require_command "$kustomize_bin"
@@ -279,8 +247,8 @@ if [ "$manifests_dir" = "$ROOT" ]; then
   git -C "$ROOT" diff --quiet -- config || \
     die "config/ has uncommitted changes; evidence must use the exact source commit"
 fi
-[ -d "$manifests_dir/config/overlays/openshift" ] || \
-  die "manifests directory does not contain config/overlays/openshift: $manifests_dir"
+[ -d "$manifests_dir/config/overlays/$overlay" ] || \
+  die "manifests directory does not contain config/overlays/$overlay: $manifests_dir"
 
 if [ "$render_only" = false ]; then
   actual_server="$("$oc_bin" whoami --show-server)"
@@ -324,7 +292,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== Rendering the source-commit OpenShift overlay ==="
+echo "=== Rendering the source-commit $overlay overlay ==="
 cp -R "$manifests_dir/config" "$workdir/config"
 set_env_value "$workdir/config/base/params.env" "MLFLOW_OPERATOR_IMAGE" "$operator_image"
 set_env_value "$workdir/config/base/params.env" "MLFLOW_IMAGE" "$mlflow_image"
@@ -334,18 +302,22 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: $namespace
 resources:
-  - ../config/overlays/openshift
+  - ../config/overlays/$overlay
 EOF
 rendered="$workdir/rendered.yaml"
 "$kustomize_bin" build "$workdir/overlay" > "$rendered"
-assert_rendered_manifests "$rendered" "$operator_image" "$mlflow_image"
+python3 "$ROOT/scripts/assert_openshift_manifests.py" \
+  --rendered "$rendered" \
+  --operator-image "$operator_image" \
+  --mlflow-image "$mlflow_image"
+ok "rendered $overlay overlay uses exactly the supplied image digests"
 if [ "$render_only" = true ]; then
   success=true
-  ok "OpenShift overlay rendered successfully without contacting a cluster"
+  ok "$overlay overlay rendered successfully without contacting a cluster"
   exit 0
 fi
 
-echo "=== Applying the OpenShift overlay to $actual_server ==="
+echo "=== Applying the $overlay overlay to $actual_server ==="
 "$oc_bin" create namespace "$namespace" >/dev/null
 "$oc_bin" label namespace "$namespace" \
   app.kubernetes.io/part-of=mlflow-operator-validation \
@@ -468,7 +440,7 @@ ocp_version="$("$oc_bin" version -o json 2>/dev/null | python3 -c 'import json,s
 kubernetes_version="$("$oc_bin" version -o json 2>/dev/null | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data.get("kubernetesVersion") or "unknown")')"
 recorded_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 python3 - "$evidence_file" "$recorded_at" "$actual_server" "$ocp_version" \
-  "$kubernetes_version" "$source_sha" "$source_tree_sha" "$operator_image" \
+  "$kubernetes_version" "$source_sha" "$source_tree_sha" "$overlay" "$operator_image" \
   "$tests_image" "$mlflow_image" "$namespace" "$operator_pod" "$mlflow_pod" <<'PY'
 import json
 import sys
@@ -482,6 +454,7 @@ from pathlib import Path
     kubernetes_version,
     source_sha,
     source_tree_sha,
+    overlay,
     operator_image,
     tests_image,
     mlflow_image,
@@ -495,6 +468,7 @@ document = {
     "recordedAt": recorded_at,
     "sourceSha": source_sha,
     "manifestTreeSha": source_tree_sha,
+    "overlay": overlay,
     "cluster": {
         "apiServer": api_server,
         "openshiftVersion": ocp_version,

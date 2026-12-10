@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -65,6 +66,12 @@ class TektonSourceContractTest(unittest.TestCase):
         ]
         path.write_text(yaml.safe_dump(document, sort_keys=False))
 
+    def _replace_list_param(self, path: Path, name: str, value: list[str]) -> None:
+        document = yaml.safe_load(path.read_text())
+        param = next(item for item in document["spec"]["params"] if item["name"] == name)
+        param["value"] = value
+        path.write_text(yaml.safe_dump(document, sort_keys=False))
+
     def _assert_rejected(self) -> None:
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             MODULE.resolve_targets()
@@ -84,15 +91,64 @@ class TektonSourceContractTest(unittest.TestCase):
                 finally:
                     path.write_text(original)
 
-    def test_commit_addressed_image_tag_is_required_in_each_pipeline_run(self):
+    def test_additional_tags_must_be_templated_on_revision_when_declared(self):
         for path in self._pipeline_paths():
             with self.subTest(path=path.name):
                 original = path.read_text()
-                self._remove_param(path, "additional-tags")
+                self._replace_list_param(path, "additional-tags", ["static-tag"])
                 try:
                     self._assert_rejected()
                 finally:
                     path.write_text(original)
+
+    def test_additional_tags_are_optional(self):
+        for path in self._pipeline_paths():
+            self._remove_param(path, "additional-tags")
+
+        targets = MODULE.resolve_targets()
+
+        self.assertIsNone(targets["operator"]["commitTag"])
+        self.assertIsNone(targets["tests"]["commitTag"])
+
+    def test_combined_operator_pipeline_does_not_require_a_tests_target(self):
+        self._pipeline_paths()[1].unlink()
+
+        targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator"})
+
+    def test_rhds_repository_branch_and_pipeline_resolver_are_supported(self):
+        repository = "https://github.com/red-hat-data-services/mlflow-operator"
+        for path in self._pipeline_paths():
+            document = yaml.safe_load(path.read_text())
+            annotations = document["metadata"]["annotations"]
+            annotations["build.appstudio.openshift.io/repo"] = (
+                f"{repository}?rev={{{{revision}}}}"
+            )
+            annotations["pipelinesascode.tekton.dev/on-cel-expression"] = (
+                'event == "pull_request" && target_branch == "rhoai-2.25" && '
+                f'target_url == "{repository}"'
+            )
+            document["spec"]["pipelineRef"]["params"] = [
+                {
+                    "name": "url",
+                    "value": "https://github.com/red-hat-data-services/konflux-central.git",
+                },
+                {"name": "revision", "value": "main"},
+                {
+                    "name": "pathInRepo",
+                    "value": "pipeline/multi-arch-container-build.yaml",
+                },
+            ]
+            path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+        with mock.patch.dict(
+            os.environ,
+            {"GITHUB_REPOSITORY": "red-hat-data-services/mlflow-operator"},
+        ):
+            targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator", "tests"})
 
     def test_non_templated_revision_is_rejected_in_each_pipeline_run(self):
         for path in self._pipeline_paths():
@@ -132,6 +188,10 @@ class WorkflowSourceContractTest(unittest.TestCase):
             triggers["pull_request"]["types"],
             ["opened", "synchronize", "reopened"],
         )
+        self.assertEqual(
+            triggers["pull_request"]["branches"],
+            ["main", "rhoai-*", "release-*"],
+        )
         self.assertNotIn("PR_TITLE", self.workflow_text)
         self.assertNotIn("PR_LABELS", self.workflow_text)
 
@@ -163,17 +223,19 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertEqual(evidence_job["permissions"], {"contents": "read"})
         steps = {step["name"]: step for step in evidence_job["steps"]}
         self.assertIn("Validate fixed inputs", steps)
-        self.assertIn(
-            "quay\\.io/opendatahub/mlflow-operator",
+        self.assertEqual(
             steps["Validate fixed inputs"]["run"],
+            "./scripts/validate-openshift-inputs.sh",
         )
+        self.assertEqual(workflow["env"]["TRUSTED_REGISTRY"], "${{ vars.TRUSTED_REGISTRY || 'quay.io/opendatahub' }}")
+        self.assertEqual(triggers["workflow_dispatch"]["inputs"]["overlay"]["default"], "openshift")
 
     def test_openshift_inputs_reject_non_github_sources_and_untrusted_images(self):
         workflow = yaml.safe_load(
             (REPO_ROOT / ".github/workflows/openshift-validation.yml").read_text()
         )
         steps = {step["name"]: step for step in workflow["jobs"]["evidence"]["steps"]}
-        script = steps["Validate fixed inputs"]["run"]
+        script = REPO_ROOT / "scripts/validate-openshift-inputs.sh"
         digest = "sha256:" + "a" * 64
         valid = {
             "SOURCE_SHA": "b" * 40,
@@ -181,13 +243,18 @@ class WorkflowSourceContractTest(unittest.TestCase):
             "OPERATOR_IMAGE": f"quay.io/opendatahub/mlflow-operator@{digest}",
             "TESTS_IMAGE": f"quay.io/opendatahub/mlflow-tests@{digest}",
             "MLFLOW_IMAGE": f"quay.io/opendatahub/mlflow@{digest}",
+            "EXPECTED_API_SERVER": "https://api.example.com:6443",
+            "NAMESPACE": "mlflow-pr-bbbbbbbbbbbb-1234567890",
+            "STORAGE_CLASS": "gp3-csi",
+            "OVERLAY": "openshift",
+            "TRUSTED_REGISTRY": "quay.io/opendatahub",
         }
 
         def validate(**updates: str) -> subprocess.CompletedProcess:
             environment = os.environ.copy()
             environment.update(valid | updates)
             return subprocess.run(
-                ["bash", "-c", script],
+                [str(script)],
                 env=environment,
                 capture_output=True,
                 text=True,
@@ -200,12 +267,46 @@ class WorkflowSourceContractTest(unittest.TestCase):
             {"OPERATOR_IMAGE": f"quay.io/untrusted/mlflow-operator@{digest}"},
             {"TESTS_IMAGE": "quay.io/opendatahub/mlflow-tests:latest"},
             {"MLFLOW_IMAGE": f"example.com/mlflow@{digest}"},
+            {"STORAGE_CLASS": "Invalid Class"},
+            {"NAMESPACE": "-invalid"},
+            {"OVERLAY": "../openshift"},
+            {"EXPECTED_API_SERVER": ""},
         ):
             with self.subTest(updates=updates):
                 self.assertNotEqual(validate(**updates).returncode, 0)
 
+        custom_registry = {
+            "TRUSTED_REGISTRY": "quay.io/redhat-services-prod",
+            "OPERATOR_IMAGE": f"quay.io/redhat-services-prod/build/mlflow-operator@{digest}",
+            "TESTS_IMAGE": f"quay.io/redhat-services-prod/build/mlflow-tests@{digest}",
+            "MLFLOW_IMAGE": f"quay.io/redhat-services-prod/build/mlflow@{digest}",
+        }
+        self.assertEqual(validate(**custom_registry).returncode, 0)
+
     def test_summary_cannot_pass_without_provenance(self):
         self.assertIn("konflux-provenance", self.workflow["jobs"]["summary"]["needs"])
+
+    def test_openshift_script_rejects_invalid_identity_inputs(self):
+        digest = "sha256:" + "a" * 64
+        base = [
+            str(REPO_ROOT / "scripts/validate-openshift.sh"),
+            "--source-sha",
+            "b" * 40,
+            "--operator-image",
+            f"quay.io/opendatahub/mlflow-operator@{digest}",
+            "--mlflow-image",
+            f"quay.io/opendatahub/mlflow@{digest}",
+            "--render-only",
+        ]
+        for extra in (["--storage-class", "Bad Class"], ["--overlay", "../rhoai"], ["--namespace", "-bad"]):
+            with self.subTest(extra=extra):
+                completed = subprocess.run(
+                    base + extra,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(completed.returncode, 0)
 
     def test_manual_dispatch_does_not_require_pr_only_provenance(self):
         provenance = self.workflow["jobs"]["konflux-provenance"]
@@ -218,7 +319,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertEqual(
             check_results["env"]["EVENT_NAME"], "${{ github.event_name }}"
         )
-        self.assertIn('"$PROVENANCE" != "skipped"', check_results["run"])
+        self.assertEqual(check_results["run"], "./scripts/summarize-pr-build.sh")
 
 
 if __name__ == "__main__":

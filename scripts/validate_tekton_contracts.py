@@ -9,8 +9,10 @@ asserted against the files Konflux actually reads instead of hardcoded guesses.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -26,10 +28,13 @@ ROOT = Path(__file__).resolve().parents[1]
 TEKTON_GLOB = ".tekton/*pull-request.yaml"
 WORKFLOW_PATH = ".github/workflows/pr-build-validation.yml"
 PIPELINE_PATH = "pipeline/multi-arch-container-build.yaml"
-REPOSITORY_URL = "https://github.com/opendatahub-io/mlflow-operator"
 SOURCE_URL_PARAM = "{{source_url}}"
 REVISION_PARAM = "{{revision}}"
-COMMIT_TAG_PARAM = "odh-pr-{{revision}}"
+MLFLOW_IMAGE_VAR = (
+    "${{ vars.MLFLOW_IMAGE || "
+    "'quay.io/opendatahub/mlflow:odh-stable@sha256:"
+    "5a7e2a217634b5d73d6e707e79133fbcadb0277a9753c846ed58fa97220efc4c' }}"
+)
 PIPELINE_DEFAULTS: dict[str, Any] = {
     "hermetic": "false",
     "build-platforms": ["linux/x86_64"],
@@ -81,34 +86,89 @@ def params_map(spec: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
-def workflow_base_branch() -> str:
+def workflow_pull_request_branches() -> list[str]:
     workflow = load_yaml(WORKFLOW_PATH)
     triggers = workflow.get("on") or workflow.get(True) or {}
     pull_request = triggers.get("pull_request") or {}
     branches = pull_request.get("branches")
     if isinstance(branches, str):
         branches = [branches]
-    if not isinstance(branches, list) or len(branches) != 1:
-        fail(f"{WORKFLOW_PATH}: expected exactly one pull_request branch, got {branches!r}")
-    return str(branches[0])
+    if branches is None:
+        return []
+    if not isinstance(branches, list) or not all(
+        isinstance(branch, str) and branch for branch in branches
+    ):
+        fail(f"{WORKFLOW_PATH}: invalid pull_request branch filter {branches!r}")
+    return branches
+
+
+def canonical_github_repository_url(value: str) -> str:
+    normalized = value.strip().rstrip("/")
+    if normalized.endswith(".git"):
+        normalized = normalized[:-4]
+    if not re.fullmatch(
+        r"https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*",
+        normalized,
+    ):
+        fail(f"expected a GitHub HTTPS repository URL, got {value!r}")
+    return normalized
+
+
+def configured_repository_url() -> str | None:
+    repository = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repository:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        fail(f"invalid GITHUB_REPOSITORY value {repository!r}")
+    return canonical_github_repository_url(f"https://github.com/{repository}")
+
+
+def annotation_repository_url(relative: str, annotations: dict[str, Any]) -> str:
+    value = annotations.get("build.appstudio.openshift.io/repo")
+    suffix = f"?rev={REVISION_PARAM}"
+    if not isinstance(value, str) or not value.endswith(suffix):
+        fail(
+            f"{relative}: build.appstudio.openshift.io/repo must end with {suffix!r}"
+        )
+    return canonical_github_repository_url(value[: -len(suffix)])
 
 
 def assert_pull_request_trigger(
-    relative: str, document: dict[str, Any], base_branch: str
+    relative: str,
+    document: dict[str, Any],
+    branch_patterns: list[str],
+    repository_url: str,
 ) -> None:
     annotations = (document.get("metadata") or {}).get("annotations") or {}
     expression = annotations.get("pipelinesascode.tekton.dev/on-cel-expression")
     if not isinstance(expression, str):
         fail(f"{relative}: pull_request CEL trigger is missing")
     normalized = " ".join(expression.split())
-    expected = (
-        f'event == "pull_request" && target_branch == "{base_branch}" && '
-        f'target_url == "{REPOSITORY_URL}"'
-    )
-    if normalized != expected:
+    if "||" in normalized:
+        fail(f"{relative}: pull_request CEL trigger must not use an OR expression")
+    event = re.search(r'\bevent\s*==\s*"([^"]+)"', normalized)
+    target_branch = re.search(r'\btarget_branch\s*==\s*"([^"]+)"', normalized)
+    target_url = re.search(r'\btarget_url\s*==\s*"([^"]+)"', normalized)
+    if not event or event.group(1) != "pull_request":
+        fail(f"{relative}: pull_request CEL trigger must require event == 'pull_request'")
+    if not target_branch:
+        fail(f"{relative}: pull_request CEL trigger must select target_branch")
+    if not target_url:
+        fail(f"{relative}: pull_request CEL trigger must select target_url")
+    expected_url = canonical_github_repository_url(repository_url)
+    actual_url = canonical_github_repository_url(target_url.group(1))
+    if actual_url != expected_url:
         fail(
-            f"{relative}: pull_request CEL trigger does not match the simulator's "
-            f"base branch and repository; expected {expected!r}, got {normalized!r}"
+            f"{relative}: pull_request CEL target_url is {actual_url!r}; "
+            f"expected the PipelineRun repository {expected_url!r}"
+        )
+    branch = target_branch.group(1)
+    if branch_patterns and not any(
+        fnmatch.fnmatchcase(branch, pattern) for pattern in branch_patterns
+    ):
+        fail(
+            f"{relative}: target branch {branch!r} is not accepted by "
+            f"{WORKFLOW_PATH} branch filters {branch_patterns!r}"
         )
 
 
@@ -136,13 +196,24 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
         fail(f"no Konflux PR PipelineRuns matched {TEKTON_GLOB}")
 
     targets: dict[str, dict[str, Any]] = {}
-    base_branch = workflow_base_branch()
+    branch_patterns = workflow_pull_request_branches()
+    configured_repository = configured_repository_url()
     for path in files:
         relative = str(path.relative_to(ROOT))
         document = load_yaml(relative)
         if document.get("kind") != "PipelineRun":
             continue
-        assert_pull_request_trigger(relative, document, base_branch)
+
+        annotations = (document.get("metadata") or {}).get("annotations") or {}
+        repository_url = annotation_repository_url(relative, annotations)
+        if configured_repository and repository_url != configured_repository:
+            fail(
+                f"{relative}: PipelineRun repository {repository_url!r} does not "
+                f"match GITHUB_REPOSITORY {configured_repository!r}"
+            )
+        assert_pull_request_trigger(
+            relative, document, branch_patterns, repository_url
+        )
 
         spec = document.get("spec", {}) or {}
         params = params_map(spec)
@@ -158,9 +229,8 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
                     f"{relative}: spec.params {name} must be {expected!r}, "
                     f"got {params.get(name)!r}"
                 )
-        annotations = (document.get("metadata") or {}).get("annotations") or {}
         expected_annotations = {
-            "build.appstudio.openshift.io/repo": f"{REPOSITORY_URL}?rev={REVISION_PARAM}",
+            "build.appstudio.openshift.io/repo": f"{repository_url}?rev={REVISION_PARAM}",
             "build.appstudio.redhat.com/commit_sha": REVISION_PARAM,
             "build.appstudio.redhat.com/target_branch": "{{target_branch}}",
         }
@@ -179,7 +249,14 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
 
         image = str(params["output-image"])
         repository = image.rsplit("/", 1)[-1].split("@", 1)[0].split(":", 1)[0]
-        role = ROLE_BY_REPOSITORY.get(repository)
+        role = next(
+            (
+                candidate
+                for suffix, candidate in ROLE_BY_REPOSITORY.items()
+                if repository == suffix or repository.endswith(f"-{suffix}")
+            ),
+            None,
+        )
         if role is None:
             fail(
                 f"{relative}: unexpected PR image {image!r}; "
@@ -195,8 +272,6 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
                 ref_params[str(item["name"])] = str(item.get("value", ""))
         if pipeline_ref.get("resolver") != "git":
             fail(f"{relative}: expected a git pipelineRef resolver")
-        if not ref_params.get("url", "").endswith("odh-konflux-central.git"):
-            fail(f"{relative}: unexpected pipelineRef url {ref_params.get('url')!r}")
         if ref_params.get("pathInRepo") != PIPELINE_PATH:
             fail(
                 f"{relative}: unexpected pipelineRef pathInRepo "
@@ -221,13 +296,20 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
 
         hermetic = str(params.get("hermetic", PIPELINE_DEFAULTS["hermetic"])).lower()
         platforms = normalize_platforms(params.get("build-platforms"))
-        tags = params.get("additional-tags") or []
-        if not isinstance(tags, list):
-            fail(f"{relative}: additional-tags must be a list, got {tags!r}")
-        if COMMIT_TAG_PARAM not in [str(tag) for tag in tags]:
+        declared_tags = params.get("additional-tags")
+        if declared_tags is None:
+            tags: list[str] = []
+        elif isinstance(declared_tags, list):
+            tags = [str(tag) for tag in declared_tags]
+        else:
             fail(
-                f"{relative}: additional-tags must include {COMMIT_TAG_PARAM!r} "
-                "so the workflow can resolve the image built for the checked-out SHA"
+                f"{relative}: additional-tags must be a list, got {declared_tags!r}"
+            )
+        commit_tags = [tag for tag in tags if REVISION_PARAM in tag]
+        if tags and not commit_tags:
+            fail(
+                f"{relative}: additional-tags must include a tag templated on "
+                f"{REVISION_PARAM!r} when additional tags are declared"
             )
 
         image_without_digest = image.split("@", 1)[0]
@@ -251,15 +333,15 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
             "declaredContext": context,
             "hermetic": hermetic,
             "platforms": platforms,
-            "additionalTags": [str(tag) for tag in tags],
+            "additionalTags": tags,
             "imageRepository": image_repository,
-            "commitTag": COMMIT_TAG_PARAM,
+            "commitTag": commit_tags[0] if commit_tags else None,
         }
 
-    if set(targets) != set(ROLE_BY_REPOSITORY.values()):
+    if "operator" not in targets:
         fail(
-            "expected exactly one PR build target for each role "
-            f"{sorted(ROLE_BY_REPOSITORY.values())}, found {sorted(targets)}"
+            "expected an operator PR build target, found "
+            f"{sorted(targets) or 'none'}"
         )
     return {role: targets[role] for role in sorted(targets)}
 
@@ -829,16 +911,24 @@ def version_tuple(value: str) -> tuple[int, int, int]:
 def assert_modules(operator_dockerfile: str) -> None:
     root_module, root_go = go_directive("go.mod")
     api_module, api_go = go_directive("api/go.mod")
-    if root_module != "github.com/opendatahub-io/mlflow-operator":
-        fail(f"go.mod: unexpected module path {root_module!r}")
-    if api_module != "github.com/opendatahub-io/mlflow-operator/api":
-        fail(f"api/go.mod: unexpected module path {api_module!r}")
+    expected_api_module = f"{root_module}/api"
+    if api_module != expected_api_module:
+        fail(
+            f"api/go.mod: module {api_module!r} must be the root module's API "
+            f"submodule {expected_api_module!r}"
+        )
+    root_go_mod = read_text("go.mod")
+    if not re.search(
+        rf"(?m)^require\s+{re.escape(api_module)}\s+v\S+(?:\s+//.*)?$",
+        root_go_mod,
+    ):
+        fail(f"go.mod: expected a require directive for {api_module!r}")
     replace = re.search(
-        r"(?m)^replace\s+github\.com/opendatahub-io/mlflow-operator/api\s+=>\s+\./api\s*$",
-        read_text("go.mod"),
+        rf"(?m)^replace\s+{re.escape(api_module)}\s+=>\s+\./api\s*$",
+        root_go_mod,
     )
     if not replace:
-        fail("go.mod: expected local replace of the api module with ./api")
+        fail(f"go.mod: expected a local replace of {api_module!r} with ./api")
     for relative in ("go.sum", "api/go.sum"):
         if not (ROOT / relative).is_file() or (ROOT / relative).stat().st_size == 0:
             fail(f"{relative}: go.sum must exist and be non-empty")
@@ -891,7 +981,9 @@ def normalize_version(value: str) -> str:
     return f"{int(match.group(1))}.{int(match.group(2))}"
 
 
-def assert_supported_versions(operator_dockerfile: str, tests_dockerfile: str) -> None:
+def assert_supported_versions(
+    operator_dockerfile: str, tests_dockerfile: str | None
+) -> None:
     raw, normalized = supported_versions()
     raw_normalized = normalize_version(raw)
     if raw_normalized != normalized:
@@ -911,11 +1003,15 @@ def assert_supported_versions(operator_dockerfile: str, tests_dockerfile: str) -
     if "SupportedMLflowVersion=" not in operator_text:
         fail(f"{operator_dockerfile}: SupportedMLflowVersion ldflag is missing")
 
-    tests_text = read_text(tests_dockerfile)
-    if "print_supported_mlflow_version.py" not in tests_text or "--normalized" not in tests_text:
-        fail("mlflow-tests image: supported version is not derived from component metadata")
-    if "MLFLOW_TEST_SUPPORTED_VERSION" not in tests_text:
-        fail("mlflow-tests image: MLFLOW_TEST_SUPPORTED_VERSION is not baked into BASH_ENV")
+    if tests_dockerfile is not None:
+        tests_text = read_text(tests_dockerfile)
+        if (
+            "print_supported_mlflow_version.py" not in tests_text
+            or "--normalized" not in tests_text
+        ):
+            fail("mlflow-tests image: supported version is not derived from component metadata")
+        if "MLFLOW_TEST_SUPPORTED_VERSION" not in tests_text:
+            fail("mlflow-tests image: MLFLOW_TEST_SUPPORTED_VERSION is not baked into BASH_ENV")
 
     lock = tomllib.loads(read_text("mlflow-tests/uv.lock"))
     packages = lock.get("package", [])
@@ -1051,8 +1147,17 @@ def assert_generator_delegation() -> None:
         fail(f"{codegen_relative}: generated-code drift no longer fails on a diff")
     kustomize_relative = ".github/workflows/verify-kustomize.yml"
     kustomize = read_text(kustomize_relative)
-    if "pull_request" not in workflow_triggers(kustomize_relative):
+    kustomize_triggers = workflow_triggers(kustomize_relative)
+    if "pull_request" not in kustomize_triggers:
         fail(f"{kustomize_relative}: manifest drift handling no longer runs on pull_request")
+    pull_request = kustomize_triggers.get("pull_request") or {}
+    expected_paths = {".github/**", "config/**", "charts/**", "Makefile"}
+    actual_paths = pull_request.get("paths") if isinstance(pull_request, dict) else None
+    if not isinstance(actual_paths, list) or set(actual_paths) != expected_paths:
+        fail(
+            f"{kustomize_relative}: pull_request paths must remain "
+            f"{sorted(expected_paths)}; got {actual_paths!r}"
+        )
     if not re.search(r"(?m)^\s*run:\s*make verify-manifests\s*$", kustomize):
         fail(
             "manifest build drift handling is no longer delegated to "
@@ -1073,18 +1178,20 @@ def assert_runtime_contract() -> None:
     for flag in ("--skip-mlflow-cr", "--mlflow-operator-image", "--namespace"):
         if flag not in deploy:
             fail(f".github/actions/deploy/deploy.py: missing {flag}")
-    workflow = read_text(".github/workflows/pr-build-validation.yml")
-    mlflow_images = re.findall(r"(?m)^\s*MLFLOW_IMAGE:\s*(\S+)\s*$", workflow)
-    if len(mlflow_images) != 1:
+    workflow = load_yaml(WORKFLOW_PATH)
+    workflow_environment = workflow.get("env") or {}
+    mlflow_image = workflow_environment.get("MLFLOW_IMAGE")
+    if mlflow_image != MLFLOW_IMAGE_VAR:
         fail(
-            "pr-build-validation.yml: MLFLOW_IMAGE must be defined exactly once "
-            "so a job-level override cannot restore a mutable reference"
+            f"{WORKFLOW_PATH}: MLFLOW_IMAGE must come from the repository "
+            f"variable expression {MLFLOW_IMAGE_VAR!r}, got {mlflow_image!r}"
         )
-    if not re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", mlflow_images[0]):
-        fail(
-            "pr-build-validation.yml: MLFLOW_IMAGE must pin the runtime by digest "
-            f"(got {mlflow_images[0]!r})"
-        )
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if isinstance(job, dict) and "MLFLOW_IMAGE" in (job.get("env") or {}):
+            fail(
+                f"{WORKFLOW_PATH}: job {job_name!r} must not override the shared "
+                "MLFLOW_IMAGE repository variable"
+            )
     manager = read_text("config/manager/manager.yaml")
     if "ENABLE_MLFLOW_OPERATOR_MODULE_CONTROLLER" not in manager:
         fail("config/manager/manager.yaml: module controller toggle is missing")
@@ -1107,7 +1214,7 @@ def assert_runtime_contract() -> None:
 def assert_tekton_contracts() -> None:
     targets = resolve_targets()
     print("Resolved Konflux PR targets:")
-    for role in ("operator", "tests"):
+    for role in sorted(targets):
         target = targets[role]
         info(
             f"{role}: image={target['image']} dockerfile={target['dockerfile']} "
@@ -1125,25 +1232,25 @@ def assert_tekton_contracts() -> None:
                 f"{role}: build-platforms={target['platforms']!r}; expected the "
                 "odh-konflux-central default linux/x86_64"
             )
-        if "odh-pr-{{revision}}" not in target["additionalTags"]:
-            fail(f"{role}: additional-tags must include odh-pr-{{{{revision}}}}")
     ok(
-        "Tekton targets resolve to two single-platform non-hermetic images with "
-        "existing Dockerfiles and build contexts"
+        f"Tekton resolves {len(targets)} single-platform non-hermetic "
+        "target(s) with existing Dockerfiles and build contexts"
     )
 
 
 def run_static() -> None:
     print("=== Konflux static build contracts ===")
-    assert_tekton_contracts()
     targets = resolve_targets()
-    for role in ("operator", "tests"):
+    assert_tekton_contracts()
+    for role in sorted(targets):
         assert_copy_sources(targets[role]["dockerfile"], targets[role]["context"])
     assert_dockerignore_contract(targets)
     assert_operator_dockerfile(targets["operator"]["dockerfile"])
-    assert_tests_dockerfile(targets["tests"]["dockerfile"])
+    tests_dockerfile = targets.get("tests", {}).get("dockerfile")
+    if tests_dockerfile is not None:
+        assert_tests_dockerfile(tests_dockerfile)
     assert_modules(targets["operator"]["dockerfile"])
-    assert_supported_versions(targets["operator"]["dockerfile"], targets["tests"]["dockerfile"])
+    assert_supported_versions(targets["operator"]["dockerfile"], tests_dockerfile)
     assert_servicemonitor_contract()
     assert_generator_delegation()
     assert_runtime_contract()

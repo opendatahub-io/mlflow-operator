@@ -6,6 +6,7 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from unittest import mock
 
@@ -231,6 +232,17 @@ class StatementTest(unittest.TestCase):
 
         self.assertEqual(MODULE.decode_verified_envelopes(raw), [envelope(), second])
 
+    @mock.patch.object(
+        MODULE.subprocess,
+        "run",
+        side_effect=subprocess.TimeoutExpired(["skopeo"], 300),
+    )
+    def test_command_timeout_is_retryable_and_diagnostic(self, run):
+        with self.assertRaisesRegex(MODULE.ProvenanceNotReady, "timed out after 300s"):
+            MODULE.run_command(["skopeo", "inspect"], not_ready=True)
+
+        run.assert_called_once()
+
     def test_verified_cosign_envelope_supplies_provenance_claims(self):
         selected, result = self._select([envelope()])
 
@@ -297,6 +309,30 @@ class StatementTest(unittest.TestCase):
         self.assertEqual(
             result["verificationSource"], "registry-attestation-unverified"
         )
+
+    @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
+    @mock.patch.object(MODULE, "fetch_attestation", return_value=envelope())
+    def test_verify_role_without_commit_tag_resolves_the_output_image(
+        self, fetch_attestation, resolve_tag_digest
+    ):
+        target = dict(TARGET)
+        target["commitTag"] = None
+
+        MODULE.verify_role(
+            "operator",
+            target,
+            SOURCE_SHA,
+            SOURCE_REPOSITORY,
+            REPOSITORY,
+            "main",
+            290,
+            "/tmp/skopeo",
+            None,
+            None,
+        )
+
+        resolve_tag_digest.assert_called_once_with(TARGET["image"], "/tmp/skopeo")
+        fetch_attestation.assert_called_once()
 
 
 if __name__ == "__main__":
