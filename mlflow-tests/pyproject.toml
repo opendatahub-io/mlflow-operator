@@ -16,6 +16,10 @@ dependencies = [
     "psycopg2-binary>=2.9.11",
     "pyyaml>=6.0.3",
     "packaging>=25.0",
+    "pyarrow>=23.0.0",
+    "matplotlib==3.11.0",
+    "numpy>=2.1.0,<2.5.0",
+    "scipy>=1.13.0,<1.18.0",
 ]
 
 [build-system]
@@ -27,6 +31,40 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mlflow_tests"]
+
+# Add IBM Power wheels repository for ppc64le architecture
+[[tool.uv.index]]
+name = "ibm-power-wheels"
+url = "https://wheels.developerfirst.ibm.com/ppc64le/linux/+simple/"
+explicit = true
+
+[tool.uv.sources]
+pyarrow = [
+    { index = "ibm-power-wheels", marker = "platform_machine == 'ppc64le'" },
+    { index = "pypi", marker = "platform_machine != 'ppc64le'" },
+]
+numpy = [
+    { index = "ibm-power-wheels", marker = "platform_machine == 'ppc64le'" },
+    { index = "pypi", marker = "platform_machine != 'ppc64le'" },
+]
+scipy = [
+    { index = "ibm-power-wheels", marker = "platform_machine == 'ppc64le'" },
+    { index = "pypi", marker = "platform_machine != 'ppc64le'" },
+]
+scikit-learn = [
+    { index = "ibm-power-wheels", marker = "platform_machine == 'ppc64le'" },
+    { index = "pypi", marker = "platform_machine != 'ppc64le'" },
+]
+matplotlib = [
+    { index = "ibm-power-wheels", marker = "platform_machine == 'ppc64le'" },
+    { index = "pypi", marker = "platform_machine != 'ppc64le'" },
+]
+
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple/"
+default = true
 
 [tool.uv]
 package = true
