@@ -436,7 +436,7 @@ while IFS= read -r assignment; do
   export "$assignment"
 done < <(python3 scripts/validate_tekton_contracts.py target-env operator)
 export KIND_CLUSTER_NAME=mlflow-pr-local
-export MLFLOW_IMAGE=quay.io/opendatahub/mlflow:odh-stable@sha256:5a7e2a217634b5d73d6e707e79133fbcadb0277a9753c846ed58fa97220efc4c
+export MLFLOW_IMAGE=quay.io/opendatahub/mlflow@sha256:5a7e2a217634b5d73d6e707e79133fbcadb0277a9753c846ed58fa97220efc4c
 
 docker build -f "$SIM_TARGET_DOCKERFILE" -t "$SIM_TARGET_IMAGE" "$SIM_TARGET_CONTEXT"
 kind create cluster --name "$KIND_CLUSTER_NAME" \

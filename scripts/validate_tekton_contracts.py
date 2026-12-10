@@ -32,8 +32,7 @@ SOURCE_URL_PARAM = "{{source_url}}"
 REVISION_PARAM = "{{revision}}"
 MLFLOW_IMAGE_VAR = (
     "${{ vars.MLFLOW_IMAGE || "
-    "'quay.io/opendatahub/mlflow:odh-stable@sha256:"
-    "5a7e2a217634b5d73d6e707e79133fbcadb0277a9753c846ed58fa97220efc4c' }}"
+    "'quay.io/opendatahub/mlflow@sha256:5a7e2a217634b5d73d6e707e79133fbcadb0277a9753c846ed58fa97220efc4c' }}"
 )
 PIPELINE_DEFAULTS: dict[str, Any] = {
     "hermetic": "false",
