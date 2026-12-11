@@ -7,11 +7,13 @@ from pathlib import Path
 import pytest
 import random
 import urllib3
+from kubernetes.client.exceptions import ApiException
 
 from mlflow_tests.enums import ResourceType, KubeVerb
 from mlflow_tests.manager.namespace import K8Manager
 from mlflow_tests.manager.user import K8UserManager
 from mlflow_tests.utils.client import ClientManager
+from mlflow_tests.utils.workspace_names import isolation_workspace_name
 from .constants.config import Config
 from .http_utils import (
     configure_ca_bundle_environment,
@@ -74,7 +76,10 @@ def pytest_configure(config):
 def _get_configured_workspaces() -> list[str]:
     """Return the workspaces for the current pytest phase."""
     if is_upgrade_phase():
-        return [get_upgrade_test_workspace()]
+        workspace = get_upgrade_test_workspace()
+        if Config.OPENSHIFT_TRACE_ROLLUP_UPGRADE:
+            return [workspace, isolation_workspace_name(workspace)]
+        return [workspace]
     return Config.WORKSPACES
 
 
@@ -204,9 +209,22 @@ def setup_clients():
 
     # Create test namespaces
     logger.info(f"Creating {len(workspaces)} test namespaces")
+    reuse_rollup_workspaces = is_upgrade_phase() and Config.OPENSHIFT_TRACE_ROLLUP_UPGRADE
+    if reuse_rollup_workspaces:
+        owner = get_upgrade_test_workspace()
+        for workspace in workspaces:
+            try:
+                namespace = core_v1_api.read_namespace(workspace)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                pytest.fail(f"Use images/test-run.sh to provision rollup upgrade workspace {workspace}")
+            if (namespace.metadata.labels or {}).get("mlflow.opendatahub.io/upgrade-test-workspace") != owner:
+                pytest.fail(f"Namespace {workspace} is not owned by upgrade workspace {owner}")
     for workspace in workspaces:
-        logger.debug(f"Creating namespace: {workspace}")
-        k8_manager.create_namespace(workspace)
+        if not reuse_rollup_workspaces:
+            logger.debug(f"Creating namespace: {workspace}")
+            k8_manager.create_namespace(workspace)
         k8_manager.label_namespace(workspace, {"mlflow-enabled": "true"})
     logger.info("Successfully created all test namespaces")
 

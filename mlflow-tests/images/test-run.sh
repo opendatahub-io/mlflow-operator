@@ -159,6 +159,9 @@ Other:
                         suites, reused deployments/infrastructure, and explicit external
                         PostgreSQL hosts are excluded. A missing rollup CronJob fails the
                         enabled smoke test instead of silently skipping it.
+  upgrade_trace_rollups_enabled
+                        Exported by upgrade phases for harness PostgreSQL, including
+                        the post phase that reuses the pre-upgrade deployment.
   upgrade_test_workspace Static workspace namespace for upgrade pytest phases. During
                         upgrade-phase runs, the harness derives workspaces and RBAC
                         setup from this namespace automatically.
@@ -237,6 +240,7 @@ done
 # Create the results dir before any early exit so config/CSV/deploy aborts can
 # still emit JUnit XML into the directory Jenkins archives.
 TEST_RESULTS_DIR="${TEST_RESULTS_DIR:-/mlflow/results}"
+export TEST_RESULTS_DIR
 mkdir -p "$TEST_RESULTS_DIR"
 
 harness_junit_path() {
@@ -437,6 +441,8 @@ fi
 # run_suite is somehow called outside the loop (e.g. during development/debugging).
 STORAGE_TYPE="${STORAGE_TYPE:-file}"
 UPGRADE_TEST_WORKSPACE="${upgrade_test_workspace:-${upgrade_workspace:-mlflow-upgrade-test-workspace}}"
+UPGRADE_TEST_WORKSPACE="${UPGRADE_TEST_WORKSPACE#"${UPGRADE_TEST_WORKSPACE%%[![:space:]]*}"}"
+UPGRADE_TEST_WORKSPACE="${UPGRADE_TEST_WORKSPACE%"${UPGRADE_TEST_WORKSPACE##*[![:space:]]}"}"
 export upgrade_test_workspace="$UPGRADE_TEST_WORKSPACE"
 export upgrade_workspace="$UPGRADE_TEST_WORKSPACE"
 
@@ -591,8 +597,15 @@ DB_SSLMODE="${DB_SSLMODE:-}"
 # `tr </dev/urandom | head` exits 141 on Linux and aborts the suite.
 RANDOM_SUFFIX=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'a-z0-9' | head -c 8)
 WORKSPACE_LIST="${workspaces:-workspace1-${RANDOM_SUFFIX},workspace2-${RANDOM_SUFFIX}}"
+MANAGE_ROLLUP_UPGRADE_WORKSPACES=false
 if [ -n "$INFERRED_UPGRADE_PHASE" ]; then
     WORKSPACE_LIST="$UPGRADE_TEST_WORKSPACE"
+    if [ "${OPENSHIFT_TRACE_ROLLUP_UPGRADE:-false}" = "true" ]; then
+        MANAGE_ROLLUP_UPGRADE_WORKSPACES=true
+        isolation_workspace="$(python3 "$REPO_ROOT/mlflow-tests/src/mlflow_tests/utils/workspace_names.py" \
+            "$UPGRADE_TEST_WORKSPACE")"
+        WORKSPACE_LIST+=",${isolation_workspace}"
+    fi
 fi
 # Export so pytest (Config.WORKSPACES) reads the same names RBAC is set up for
 export workspaces="$WORKSPACE_LIST"
@@ -606,6 +619,7 @@ declare -A _TEST_CA_ENV_VALUES=()
 declare -A _TEST_CA_ENV_WAS_SET=()
 _TEST_CA_ENV_CAPTURED=false
 _CREATED_WORKSPACES=""  # tracks only namespaces created by this run (not pre-existing)
+_BOUND_WORKSPACES=""    # tracks workspace RoleBindings this run may have applied
 # Set to true after the first suite so subsequent suites skip re-deploying the operator.
 _OPERATOR_DEPLOYED=false
 
@@ -1038,7 +1052,11 @@ cleanup() {
     done
 
     if [ "$should_cleanup_mlflow" = "true" ]; then
-        for ws in $(echo "$WORKSPACE_LIST" | tr ',' ' '); do
+        local cleanup_workspaces="$WORKSPACE_LIST"
+        if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ]; then
+            cleanup_workspaces="$_BOUND_WORKSPACES"
+        fi
+        for ws in $(echo "$cleanup_workspaces" | tr ',' ' '); do
             ws=$(echo "$ws" | xargs); [ -z "$ws" ] && continue
             kubectl delete rolebinding "mlflow-permissions-${MLFLOW_NAME}" -n "$ws" --ignore-not-found 2>/dev/null || true
         done
@@ -1072,6 +1090,31 @@ terminate_on_signal() {
     cleanup "$signal_status" || true
     exit "$signal_status"
 }
+
+rollup_workspace_state() {
+    local namespace="$1" identity
+    if ! identity="$(kubectl get namespace "$namespace" --ignore-not-found \
+        -o 'jsonpath={.metadata.name}{"|"}{.metadata.labels.mlflow\.opendatahub\.io/upgrade-test-workspace}')"; then
+        return 1
+    fi
+    case "$identity" in
+        "") printf 'missing' ;;
+        "$namespace|$UPGRADE_TEST_WORKSPACE") printf 'owned' ;;
+        *) echo "ERROR: Namespace $namespace is not owned by upgrade workspace $UPGRADE_TEST_WORKSPACE." >&2; return 1 ;;
+    esac
+}
+
+# Check both namespaces before CSV patching, deployment, or installing cleanup
+# traps that could delete resources from a cluster the harness has not touched.
+if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ]; then
+    if [[ ${#UPGRADE_TEST_WORKSPACE} -gt 63 || ! "$UPGRADE_TEST_WORKSPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
+        fail_run "test_config" "Invalid upgrade_test_workspace namespace name: ${UPGRADE_TEST_WORKSPACE}"
+    fi
+    for ws in ${WORKSPACE_LIST//,/ }; do
+        rollup_workspace_state "$ws" >/dev/null || \
+            fail_run "test_workspace_ownership" "Could not verify ownership of namespace ${ws}"
+    done
+fi
 
 trap 'cleanup "$?"' EXIT
 trap 'terminate_on_signal 130' INT
@@ -1137,11 +1180,17 @@ EOF
     for ws in $(echo "$WORKSPACE_LIST" | tr ',' ' '); do
         ws=$(echo "$ws" | xargs)
         [ -z "$ws" ] && continue
+        if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ] && \
+            [ "$(rollup_workspace_state "$ws")" != "owned" ]; then
+            return 1
+        fi
+        # Register cleanup before apply so a pending signal cannot skip this binding.
+        _BOUND_WORKSPACES="${_BOUND_WORKSPACES:+${_BOUND_WORKSPACES},}${ws}"
         kubectl create rolebinding "mlflow-permissions-${MLFLOW_NAME}" \
             --clusterrole=admin \
             --serviceaccount="${NAMESPACE}:${MLFLOW_SA_NAME}" \
             -n "$ws" \
-            --dry-run=client -o yaml | kubectl apply -f -
+            --dry-run=client -o yaml | kubectl apply -f - || return 1
     done
 
     kubectl create rolebinding "mlflow-permissions-${MLFLOW_NAME}" \
@@ -1181,20 +1230,51 @@ run_suite_body() {
     echo "  Suite: storage=${STORAGE_TYPE} backend=${BACKEND_STORE} registry=${REGISTRY_STORE}"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-    # The smoke test inspects the harness PostgreSQL pod and requires a CronJob.
+    # Upgrade post phases reconnect to the PostgreSQL database from the pre phase.
     local rollup_smoke_enabled=false
-    if [ "$SKIP_DEPLOYMENT" != "true" ] \
-        && [ "$SKIP_INFRASTRUCTURE" != "true" ] \
-        && [[ "$BACKEND_STORE" == "postgres" || "$BACKEND_STORE" == "postgresql" ]] \
-        && [ -z "${DB_HOST:-}" ] \
-        && [[ "$STORAGE_TYPE" == "s3" || "$STORAGE_TYPE" == "externals3" ]]; then
-        rollup_smoke_enabled=true
+    local upgrade_rollups_enabled=false
+    local configure_rollup_schedule=false
+    if [ "$SKIP_INFRASTRUCTURE" != "true" ] && [ -z "${DB_HOST:-}" ] \
+        && [[ "$BACKEND_STORE" == "postgres" || "$BACKEND_STORE" == "postgresql" ]]; then
+        if [ -n "$INFERRED_UPGRADE_PHASE" ]; then
+            upgrade_rollups_enabled=true
+            # The OpenShift upgrade exercises operator defaults and isolates the schedule
+            # after checking the live version.
+            if [ "${OPENSHIFT_TRACE_ROLLUP_UPGRADE:-false}" != "true" ] \
+                && [[ "$INFERRED_UPGRADE_PHASE" == pre_upgrade && "$MLFLOW_TEST_SUPPORTED_VERSION" =~ ^v?([0-9]+)\.([0-9]+) ]] \
+                && (( BASH_REMATCH[1] > 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] >= 17) )); then
+                configure_rollup_schedule=true
+            fi
+        elif [ "$SKIP_DEPLOYMENT" != "true" ] && [[ "$STORAGE_TYPE" == "s3" || "$STORAGE_TYPE" == "externals3" ]]; then
+            rollup_smoke_enabled=true
+            configure_rollup_schedule=true
+        fi
     fi
 
     # ── Workspace namespaces (idempotent) ────────────────────────────────────────
+    local workspace_state
     for ws in $(echo "$WORKSPACE_LIST" | tr ',' ' '); do
         ws=$(echo "$ws" | xargs); [ -z "$ws" ] && continue
-        if ! kubectl get namespace "$ws" &>/dev/null; then
+        if [ "$MANAGE_ROLLUP_UPGRADE_WORKSPACES" = "true" ]; then
+            if ! workspace_state="$(rollup_workspace_state "$ws")"; then
+                fail_suite "test_workspace_ownership" "Could not verify ownership of namespace ${ws}"
+                return 1
+            fi
+            [ "$workspace_state" = "missing" ] || continue
+            if ! kubectl create -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: "$ws"
+  labels:
+    mlflow.opendatahub.io/upgrade-test-workspace: "$UPGRADE_TEST_WORKSPACE"
+EOF
+            then
+                fail_suite "test_create_workspace_namespace" "Failed to create owned workspace namespace ${ws}"
+                return 1
+            fi
+            _CREATED_WORKSPACES="${_CREATED_WORKSPACES:+${_CREATED_WORKSPACES},}${ws}"
+        elif ! kubectl get namespace "$ws" &>/dev/null; then
             if ! kubectl create namespace "$ws"; then
                 fail_suite "test_create_workspace_namespace" "Failed to create workspace namespace ${ws}"
                 return 1
@@ -1228,12 +1308,16 @@ run_suite_body() {
             fi
         fi
         [ -n "${MLFLOW_RESOLVED_IMAGE}" ] && deploy_args+=(--mlflow-image "$MLFLOW_RESOLVED_IMAGE")
+        if [ -n "$INFERRED_UPGRADE_PHASE" ] && \
+            [ "${OPENSHIFT_TRACE_ROLLUP_UPGRADE:-false}" = "true" ]; then
+            deploy_args+=(--use-operator-mlflow-image)
+        fi
 
         [ -n "${POSTGRES_IMAGE:-}"  ] && deploy_args+=(--postgres-image  "$POSTGRES_IMAGE")
         [ -n "${SEAWEEDFS_IMAGE:-}" ] && deploy_args+=(--seaweedfs-image "$SEAWEEDFS_IMAGE")
         [ -n "${DB_SSLMODE:-}"      ] && deploy_args+=(--postgres-sslmode "$DB_SSLMODE")
         [ -n "${TRACE_ARCHIVAL_RETENTION:-}" ] && deploy_args+=(--trace-archival-retention "$TRACE_ARCHIVAL_RETENTION")
-        [ "$rollup_smoke_enabled" = "true" ] && deploy_args+=(--trace-rollups-smoke)
+        [ "$configure_rollup_schedule" = "true" ] && deploy_args+=(--trace-rollups-smoke)
         [ "${POSTGRES_TLS:-false}"  = "true" ] && deploy_args+=(--postgres-tls)
         [ "${SEAWEEDFS_TLS:-false}" = "true" ] && deploy_args+=(--seaweedfs-tls)
         [ -n "${CA_BUNDLE_PATH:-}"      ] && deploy_args+=(--ca-bundle-path       "$CA_BUNDLE_PATH")
@@ -1533,6 +1617,7 @@ run_suite_body() {
         fi
     fi
     export trace_rollups_enabled="$rollup_smoke_enabled"
+    export upgrade_trace_rollups_enabled="$upgrade_rollups_enabled"
 
     local results_file="${TEST_RESULTS_DIR}/xunit_report_${STORAGE_TYPE}.xml"
     echo "  Running tests (output: $results_file)..."
