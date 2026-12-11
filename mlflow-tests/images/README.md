@@ -248,6 +248,12 @@ BACKEND_STORE=postgres REGISTRY_STORE=postgres DB_HOST=... DB_PASSWORD=... bash 
 
 ### Trace rollup upgrade on OpenShift
 
+The RHOAI 3.5.2 → 3.6.0 scenario exercises MLflow 3.14.0 → 3.17.0 with PostgreSQL.
+It checks preservation across two workspaces, automatic schema migration with
+the operator-supplied image, experiment tags, the first scheduled rollup, SQL
+aggregates, and public analytics. The post-upgrade maintenance test checks
+late updates, rebuilds, and repeat runs. See [RHAI-134963](https://redhat.atlassian.net/browse/RHAI-134963).
+
 For both pre-upgrade and post-upgrade, set `OPENSHIFT_TRACE_ROLLUP_UPGRADE=true`,
 `BACKEND_STORE=postgres`, and `SKIP_INFRASTRUCTURE=false`. Leave `DB_HOST` unset
 in both your environment and `.env` so the harness selects its own PostgreSQL.
@@ -270,13 +276,19 @@ uv run python -m tests.upgrade.watch_rollup_migration \
 ```
 
 Start the upgrade when the observer prints `Ready to monitor`. Run post-upgrade
-after the upgrade and observer succeed. For 3.14 → 3.17, skip the observer.
-The observer can verify short migrations when the target operator records the
-suspended CronJob UID on the migration Job. For older target operators, the
-observer needs a live sample while the migration Job is active.
+after the upgrade and observer succeed. The observer fails if it sees scheduling
+enabled during migration. If migration succeeds and scheduling resumes without
+a confirmed suspension sample, the observer reports suspension as inconclusive
+and post-upgrade verification proceeds. For 3.14 → 3.17, skip the observer.
 
-If aging validation fails, rerun it on the same deployment and workspace to reuse
-its checkpoint.
+For the natural-aging follow-up, keep the deployment and workspace after the
+post-upgrade maintenance test. Wait for the first default 02:00 UTC run after
+the recent trace's UTC day has closed for at least 24 hours, then rerun
+post-upgrade with `OPENSHIFT_TRACE_ROLLUP_AGING=true`. This verifies scheduled
+span-cost publication, then completes the open traces through the public API
+and verifies trace-metric publication with a Job from the CronJob template.
+If aging validation fails, rerun it on the same deployment and workspace to
+reuse its checkpoint.
 
 ### Trace rollup smoke
 

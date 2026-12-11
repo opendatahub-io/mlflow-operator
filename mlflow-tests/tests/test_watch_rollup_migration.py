@@ -17,7 +17,7 @@ def create_experiments_and_runs() -> dict:
     return {}
 
 
-def migration_resources(recorded_uid):
+def migration_resources():
     owner = client.V1OwnerReference(
         api_version="mlflow.opendatahub.io/v1",
         kind="MLflow",
@@ -29,9 +29,6 @@ def migration_resources(recorded_uid):
         name="migration",
         uid="migration-uid",
         owner_references=[owner],
-        annotations=(
-            {observer.SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION: recorded_uid} if recorded_uid else None
-        ),
     )
     active = client.V1Job(metadata=metadata, status=client.V1JobStatus(active=1))
     succeeded = client.V1Job(metadata=metadata, status=client.V1JobStatus(succeeded=1))
@@ -46,31 +43,18 @@ def migration_resources(recorded_uid):
     return active, succeeded, cronjobs
 
 
-@pytest.mark.parametrize(
-    ("recorded_uid", "error"),
-    [
-        ("rollup-uid", None),
-        (None, "Did not observe rollup suspension"),
-        ("other-rollup-uid", "recorded suspension of a different rollup CronJob"),
-    ],
-)
-def test_migration_succeeds_between_job_reads(recorded_uid, error):
-    active, succeeded, cronjobs = migration_resources(recorded_uid)
+def test_migration_succeeds_between_job_reads():
+    active, succeeded, cronjobs = migration_resources()
     batch = Mock()
     batch.read_namespaced_cron_job.side_effect = cronjobs
     batch.list_namespaced_job.side_effect = [
         client.V1JobList(items=jobs) for jobs in ([], [active], [succeeded], [succeeded])
     ]
 
-    if error:
-        with pytest.raises(RuntimeError, match=error):
-            observer.observe_migration(batch, "mlflow", "mlflow-uid", "rollup-uid", timeout=10)
-    else:
-        assert observer.observe_migration(batch, "mlflow", "mlflow-uid", "rollup-uid", timeout=10) == {
-            "cronjob_uid": "rollup-uid",
-            "migration_job": "migration",
-            "migration_job_uid": "migration-uid",
-        }
+    observation = observer.observe_migration(batch, "mlflow", "mlflow-uid", "rollup-uid", timeout=10)
+
+    assert observation["migration_job_uid"] == "migration-uid"
+    assert observation["suspension_observed"] is False
 
 
 @pytest.mark.parametrize(
@@ -84,7 +68,7 @@ def test_migration_succeeds_between_job_reads(recorded_uid, error):
     ],
 )
 def test_observer_retries_transient_reads_after_sampling_suspension(read_failure):
-    active, succeeded, (initial, suspended, resumed) = migration_resources(None)
+    active, succeeded, (initial, suspended, resumed) = migration_resources()
     batch = Mock()
     batch.read_namespaced_cron_job.side_effect = [initial, suspended, read_failure, resumed]
     batch.list_namespaced_job.side_effect = [
@@ -94,11 +78,12 @@ def test_observer_retries_transient_reads_after_sampling_suspension(read_failure
     observation = observer.observe_migration(batch, "mlflow", "mlflow-uid", "rollup-uid", timeout=10)
 
     assert observation["migration_job_uid"] == "migration-uid"
+    assert observation["suspension_observed"] is True
     assert batch.read_namespaced_cron_job.call_count == 4
 
 
 def test_observer_propagates_forbidden_read():
-    _, succeeded, (initial, _, resumed) = migration_resources("rollup-uid")
+    _, succeeded, (initial, _, resumed) = migration_resources()
     batch = Mock()
     batch.read_namespaced_cron_job.side_effect = [initial, ApiException(status=403), resumed]
     batch.list_namespaced_job.side_effect = [

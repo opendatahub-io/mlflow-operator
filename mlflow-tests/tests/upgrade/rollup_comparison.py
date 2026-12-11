@@ -44,14 +44,14 @@ QUERIES = {
 TOLERANCE = 1e-12
 
 
-def read_snapshot(connection, experiment_ids) -> dict[str, list[dict]]:
-    """Read the fixture's raw data, summaries and queue at one PostgreSQL snapshot."""
+def read_snapshot(connection, experiment_ids, *, tables=QUERIES) -> dict[str, list[dict]]:
+    """Read the requested fixture tables at one PostgreSQL snapshot."""
     with connection, connection.cursor(cursor_factory=RealDictCursor) as cursor:
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot = {}
         ids = list(map(int, experiment_ids))
-        for name, query in QUERIES.items():
-            cursor.execute(f"{query} WHERE experiment_id = ANY(%s)", (ids,))
+        for name in tables:
+            cursor.execute(f"{QUERIES[name]} WHERE experiment_id = ANY(%s)", (ids,))
             rows = cursor.fetchall()
             if name == "queue" or name in FAMILIES:
                 for row in rows:

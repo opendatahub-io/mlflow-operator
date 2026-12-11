@@ -1452,7 +1452,7 @@ data:
 				)
 				g.Expect(commandErr).NotTo(HaveOccurred())
 				g.Expect(command).To(ContainSubstring("python3.12"))
-				g.Expect(command).To(ContainSubstring("run_sql_trace_rollups("))
+				g.Expect(command).To(ContainSubstring("run_sql_trace_rollup_scheduler"))
 
 				automount, automountErr := kubectlOutput(
 					"get", "cronjob", rollupsCronJobName, "-n", namespace,

@@ -1117,9 +1117,6 @@ func (r *MLflowReconciler) handleMigration(ctx context.Context, mlflow *mlflowv1
 		if err := controllerutil.SetControllerReference(mlflow, job, r.Scheme); err != nil {
 			return ctrl.Result{}, true, err
 		}
-		if err := r.annotateSuspendedTraceRollups(ctx, mlflow, job); err != nil {
-			return ctrl.Result{}, true, err
-		}
 		if err := r.Create(ctx, job); err != nil && !errors.IsAlreadyExists(err) {
 			return ctrl.Result{}, true, err
 		}

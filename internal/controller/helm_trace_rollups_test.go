@@ -109,7 +109,7 @@ func TestTraceRollupsRendering(t *testing.T) {
 				}
 			}
 			command := strings.Join(pod.Containers[0].Command, " ")
-			if !strings.Contains(command, "run_sql_trace_rollups(") || !strings.Contains(command, "failed partitions") {
+			if !strings.Contains(command, "run_sql_trace_rollup_scheduler") || !strings.Contains(command, "failed partitions") {
 				t.Fatal("standalone script or failure propagation missing")
 			}
 		})

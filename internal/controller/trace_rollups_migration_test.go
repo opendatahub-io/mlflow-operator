@@ -325,10 +325,8 @@ var _ = Describe("Trace rollup migration coordination", func() {
 		if enabled {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cronJob.Spec.Suspend).To(Equal(ptr(true)))
-			Expect(migrationJob.Annotations).To(HaveKeyWithValue(migrationSuspendedRollupCronJobUIDAnnotation, string(cronJob.UID)))
 		} else {
 			Expect(errors.IsNotFound(err)).To(BeTrue())
-			Expect(migrationJob.Annotations).NotTo(HaveKey(migrationSuspendedRollupCronJobUIDAnnotation))
 		}
 		markFinished(migrationJob)
 

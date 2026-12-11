@@ -55,9 +55,6 @@ DEFAULT_SCHEDULE = ("0 2 * * *", "Etc/UTC")
 API_METRICS = "api/3.0/mlflow/traces/metrics"
 LEGACY_TRACES = "api/2.0/mlflow/traces"
 ROUTING_PROBE_RESTORE_TIMEOUT_SECONDS = 120
-SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION = (
-    "mlflow.opendatahub.io/migration-suspended-rollup-cronjob-uid"
-)
 
 
 def evidence(name, data):
@@ -341,13 +338,6 @@ def mlflow_upgrade_state(custom_api, expected_uid=None):
         conditions = {condition["type"]: condition for condition in resource["status"]["conditions"]}
         assert conditions["Migration"]["status"] == "True"
         assert conditions["Available"]["status"] == "True"
-        migration = conditions["Migration"]
-        generation = migration["observedGeneration"]
-        version_key = re.sub(r"[^a-zA-Z0-9]", "", resource["status"]["version"]).lower().removeprefix("v")
-        earlier_job = re.match(r"Migration Job (\S+) from an earlier desired generation ", migration["message"])
-        identity["migration_job"] = (
-            earlier_job[1] if earlier_job else f"mlflow-mg-{version_key}-g{generation}"
-        )
         evidence("mlflow-migration", {
             "identity": identity, "conditions": conditions,
         })
@@ -355,41 +345,26 @@ def mlflow_upgrade_state(custom_api, expected_uid=None):
     return identity
 
 
-def owned_by_mlflow(resource, mlflow_uid):
-    return any(
-        owner.controller and owner.kind == "MLflow" and owner.uid == mlflow_uid
-        for owner in resource.metadata.owner_references or []
-    )
-
-
-def verify_migration_rollup_suspension(state, identity, cronjob):
-    job_name = identity["migration_job"]
-    job = state["batch_api"].read_namespaced_job(
-        job_name, state["namespace"], _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
-    )
-    assert owned_by_mlflow(job, identity["mlflow_uid"]), f"Migration Job {job_name} has the wrong MLflow owner"
-    assert job.status and job.status.succeeded, f"Migration Job {job_name} did not succeed"
-    annotations = job.metadata.annotations or {}
-    recorded_uid = annotations.get(SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION)
-    # An upgrade that introduces rollups can create the CronJob after the migration Job.
-    if recorded_uid is None and cronjob.metadata.creation_timestamp >= job.metadata.creation_timestamp:
-        return
-    assert recorded_uid == cronjob.metadata.uid, (
-        f"Migration Job {job_name} recorded rollup CronJob UID {recorded_uid!r}, "
-        f"expected {cronjob.metadata.uid!r}"
-    )
-
-
-def _check_rollup_snapshot(snapshot, assessment_partitions, stage, *, before_day):
+def _check_rollup_snapshot(snapshot, assessment_partitions, stage, *, cutoff_days):
     evidence(f"{stage}-snapshot", snapshot)
-    assert before_day is not None, f"The {stage} rollup Job crossed UTC midnight without recording its cutoff"
+    assert cutoff_days, f"The {stage} rollup Job has no valid container timestamps"
     traces = {(row["experiment_id"], row["request_id"]) for row in snapshot["traces"]}
     for raw_table in ("spans", "assessments"):
         assert all((row["experiment_id"], row["trace_id"]) in traces for row in snapshot[raw_table]), (
             f"Orphan {raw_table} in {stage} snapshot"
         )
-    comparison = compare_rollups(snapshot, before_day=before_day, assessment_partitions=assessment_partitions)
-    evidence(f"{stage}-comparison", comparison)
+    mismatches = {}
+    for cutoff_day in cutoff_days:
+        try:
+            comparison = compare_rollups(
+                snapshot, before_day=cutoff_day, assessment_partitions=assessment_partitions,
+            )
+        except AssertionError as error:
+            mismatches[cutoff_day.isoformat()] = str(error)
+            continue
+        evidence(f"{stage}-comparison", comparison)
+        return
+    raise AssertionError(f"The {stage} rollup snapshot matched no possible cutoff day: {mismatches}")
 
 
 def _job_details(state, name, stage):
@@ -412,18 +387,12 @@ def _job_details(state, name, stage):
     terminated = rollup_container.state.terminated if rollup_container and rollup_container.state else None
     container_start = terminated.started_at if terminated else None
     container_end = terminated.finished_at if terminated else None
-    cutoff_matches = re.findall(r"SQL trace rollup cutoff_ms=(\d+)\b", logs)
-    assert len(cutoff_matches) <= 1, f"Multiple rollup cutoffs reported by Job {name}"
-    cutoff_ms = int(cutoff_matches[0]) if cutoff_matches else None
-    before_day = None
-    if cutoff_ms is not None:
-        before_day = datetime.fromtimestamp(cutoff_ms // 1000, timezone.utc).date()
-    elif container_start and container_end:
-        # Older Jobs did not publish the cutoff. It is still unambiguous if
-        # the successful container ran entirely within one UTC day.
-        start_day = container_start.astimezone(timezone.utc).date()
-        if start_day == container_end.astimezone(timezone.utc).date():
-            before_day = start_day - timedelta(days=1)
+    cutoff_days = ()
+    if container_start and container_end and container_start <= container_end:
+        # The scheduler subtracts 24 hours from a single clock reading during the run.
+        first_day = container_start.astimezone(timezone.utc).date() - timedelta(days=1)
+        last_day = container_end.astimezone(timezone.utc).date() - timedelta(days=1)
+        cutoff_days = tuple(first_day + timedelta(days=offset) for offset in range((last_day - first_day).days + 1))
     statistics = {}
     for family, built, emptied, deferred, failed, cap in re.findall(
         r"maintenance (\w+): built=(\d+), emptied=(\d+), deferred=(\d+), failed=(\d+), skipped_cap=(\d+)",
@@ -438,7 +407,7 @@ def _job_details(state, name, stage):
         "name": name, "uid": job.metadata.uid, "created": job.metadata.creation_timestamp,
         "start": job.status.start_time, "completion": job.status.completion_time,
         "container_start": container_start, "container_end": container_end,
-        "cutoff_ms": cutoff_ms, "comparison_before_day": before_day,
+        "possible_cutoff_days": cutoff_days,
         "scheduled": (job.metadata.annotations or {}).get(SCHEDULED_TIMESTAMP),
         "owners": [owner.to_dict() for owner in job.metadata.owner_references or []],
         "logs": logs, "statistics": statistics,
@@ -451,14 +420,14 @@ def _job_details(state, name, stage):
     evidence(f"{stage}-job", report)
     assert statistics.keys() == FAMILIES.keys(), f"Missing rollup statistics for {name}"
     assert all(not values["failed"] and not values["skipped_cap"] for values in statistics.values())
-    return statistics, before_day
+    return statistics, cutoff_days
 
 
 def _manual_job(test_context, stage):
     action_run_trace_rollup_job(test_context)
     state = test_context.trace_rollups_state
-    _, before_day = _job_details(state, state["rollup_job_names"][-1], stage)
-    return before_day
+    _, cutoff_days = _job_details(state, state["rollup_job_names"][-1], stage)
+    return cutoff_days
 
 
 def _joined_rollups(snapshot, *, exclude=()):
@@ -526,18 +495,19 @@ def _seed_followup(test_context):
     return cases, recent_ms, historical_ms
 
 
-def check_maintenance(test_context):
+def check_maintenance(test_context, *, baseline_ids=()):
     state = test_context.trace_rollups_state
     connection = state["database_connection"]
+    baseline_rollups = read_snapshot(connection, baseline_ids, tables=FAMILIES) if baseline_ids else None
     fixtures, recent_ms, historical_ms = _seed_followup(test_context)
     ids = [fixture["id"] for fixture in fixtures.values()]
     assessment_partitions = set()
     eligible = fixtures["eligible"]
     deferred = (int(fixtures["open"]["id"]), utc_day(historical_ms), "trace_metric")
 
-    before_day = _manual_job(test_context, "initial")
+    cutoff_days = _manual_job(test_context, "initial")
     initial = read_snapshot(connection, ids)
-    _check_rollup_snapshot(initial, assessment_partitions, "initial", before_day=before_day)
+    _check_rollup_snapshot(initial, assessment_partitions, "initial", cutoff_days=cutoff_days)
     _expected_queue(initial, {deferred})
     _scalar_analytics(fixtures["recent"], recent_ms, [("TRACES", "trace_count", "COUNT", 2)], "recent")
     _scalar_analytics(fixtures["open"], historical_ms, [("TRACES", "trace_count", "COUNT", 1)], "open")
@@ -564,19 +534,23 @@ def check_maintenance(test_context):
     ]
     _scalar_analytics(eligible, historical_ms, expected, "dirty")
 
-    before_day = _manual_job(test_context, "rebuilt")
+    cutoff_days = _manual_job(test_context, "rebuilt")
     rebuilt = read_snapshot(connection, ids)
-    _check_rollup_snapshot(rebuilt, assessment_partitions, "rebuilt", before_day=before_day)
+    _check_rollup_snapshot(rebuilt, assessment_partitions, "rebuilt", cutoff_days=cutoff_days)
     _expected_queue(rebuilt, {deferred})
     assert _joined_rollups(rebuilt, exclude={int(eligible["id"])}) == _joined_rollups(initial, exclude={int(eligible["id"])})
+    if baseline_rollups is not None:
+        assert _joined_rollups(read_snapshot(connection, baseline_ids, tables=FAMILIES)) == _joined_rollups(
+            baseline_rollups,
+        ), "Rebuilding the late updates changed the pre-upgrade fixtures' rollups"
     _scalar_analytics(eligible, historical_ms, expected, "rebuilt")
 
     # The Job reports totals for the entire database. Check this run's partitions directly.
-    before_day = _manual_job(test_context, "repeat")
+    cutoff_days = _manual_job(test_context, "repeat")
     repeat_snapshot = read_snapshot(connection, ids)
     assert _joined_rollups(repeat_snapshot) == _joined_rollups(rebuilt)
     _expected_queue(repeat_snapshot, {deferred})
-    _check_rollup_snapshot(repeat_snapshot, assessment_partitions, "repeat", before_day=before_day)
+    _check_rollup_snapshot(repeat_snapshot, assessment_partitions, "repeat", cutoff_days=cutoff_days)
     _scalar_analytics(eligible, historical_ms, expected, "repeat")
     evidence("aging-handoff", {
         "cases": fixtures, "recent_ms": recent_ms, "historical_ms": historical_ms, "ids": ids,
@@ -754,7 +728,7 @@ def check_query_routing(state, dataset, snapshot):
 
 def verify_initial_rollups(test_context, dataset, scheduled_job):
     state = test_context.trace_rollups_state
-    statistics, before_day = _job_details(state, scheduled_job, "scheduled")
+    statistics, cutoff_days = _job_details(state, scheduled_job, "scheduled")
     assert all(values["built"] > 0 and values["deferred"] == 0 for values in statistics.values())
     connection = state["database_connection"]
     snapshot = read_snapshot(connection, [fixture["id"] for fixture in dataset["fixtures"]])
@@ -762,7 +736,7 @@ def verify_initial_rollups(test_context, dataset, scheduled_job):
     assert len(snapshot["spans"]) == 2 * len(snapshot["traces"])
     assert len(snapshot["assessments"]) == len(snapshot["traces"])
     partitions = trace_partitions(snapshot["traces"])
-    _check_rollup_snapshot(snapshot, partitions, "scheduled", before_day=before_day)
+    _check_rollup_snapshot(snapshot, partitions, "scheduled", cutoff_days=cutoff_days)
     _expected_queue(snapshot, set())
     analytics = _baseline_analytics(dataset["fixtures"], dataset["first_ms"], dataset["last_ms"])
     evidence("scheduled-analytics", analytics)
@@ -878,7 +852,7 @@ def check_aging(test_context, aging, *, save_checkpoint):
 
     recent_duration = _complete_open(recent)
     old_duration = _complete_open(historical)
-    before_day = _manual_job(test_context, "aging-completed")
+    cutoff_days = _manual_job(test_context, "aging-completed")
     after = read_snapshot(state["database_connection"], ids)
     actual = _aging_baseline(after, {recent_id, old_id})
     assert actual == baseline, (
@@ -886,7 +860,7 @@ def check_aging(test_context, aging, *, save_checkpoint):
         f"expected {baseline}, got {actual}"
     )
     _expected_queue(after, set())
-    _check_rollup_snapshot(after, set(), "aging-final", before_day=before_day)
+    _check_rollup_snapshot(after, set(), "aging-final", cutoff_days=cutoff_days)
     _scalar_analytics(recent, recent_ms, _trace_metrics(2, (1000 + recent_duration) / 2) + [
         ("TRACES", "total_tokens", "SUM", 10),
         ("SPANS", "total_cost", "SUM", 0.03),

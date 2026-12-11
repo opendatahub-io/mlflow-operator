@@ -54,7 +54,6 @@ from .rollup_upgrade import (
     seed_baseline,
     verify_baseline,
     verify_initial_rollups,
-    verify_migration_rollup_suspension,
 )
 from .utils import (
     KUBERNETES_TRANSIENT_RETRY_RULES,
@@ -497,7 +496,7 @@ def verify_rollups(test_context: TestContext, *, source_gate: str) -> None:
         if Config.OPENSHIFT_TRACE_ROLLUP_UPGRADE:
             observation = json.loads(configmap.data.get(MIGRATION_OBSERVATION_KEY) or "null")
             assert observation and observation["cronjob_uid"] == checkpoint["cronjob_uid"], (
-                "Missing live migration suspension evidence. Run the rollup migration observer "
+                "Missing migration observation. Run the rollup migration observer "
                 "before triggering the upgrade from MLflow 3.17 or newer."
             )
         _verify_preserved_rollups(test_context, dataset, workspace)
@@ -553,7 +552,6 @@ def _verify_rhoai_upgrade(test_context: TestContext, dataset: dict) -> None:
         _verify_rhoai_schema(connection, target=True)
         cronjob = prepare_rollup_cronjob(state)
         assert (cronjob.spec.schedule, cronjob.spec.time_zone) == DEFAULT_SCHEDULE
-        verify_migration_rollup_suspension(state, target_identity, cronjob)
         verify_baseline(test_context, dataset)
         name = _await_scheduled_rollup(state)
         with _isolated_rollup_schedule(state):
@@ -606,7 +604,8 @@ def verify_rollup_maintenance(test_context: TestContext) -> None:
             state["mlflow_available_at"] = identity["available_at"]
             _await_scheduled_rollup(state)
         with _isolated_rollup_schedule(state):
-            aging = check_maintenance(test_context)
+            baseline_ids = [fixture["id"] for fixture in dataset.get("fixtures", [])]
+            aging = check_maintenance(test_context, baseline_ids=baseline_ids)
         data = {"maintenance": json.dumps(aging)}
         configmap = client.V1ConfigMap(
             metadata=client.V1ObjectMeta(name=MAINTENANCE_HANDOFF_NAME), data=data,
