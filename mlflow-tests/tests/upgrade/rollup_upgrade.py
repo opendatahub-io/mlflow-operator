@@ -55,6 +55,9 @@ DEFAULT_SCHEDULE = ("0 2 * * *", "Etc/UTC")
 API_METRICS = "api/3.0/mlflow/traces/metrics"
 LEGACY_TRACES = "api/2.0/mlflow/traces"
 ROUTING_PROBE_RESTORE_TIMEOUT_SECONDS = 120
+SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION = (
+    "mlflow.opendatahub.io/migration-suspended-rollup-cronjob-uid"
+)
 
 
 def evidence(name, data):
@@ -338,11 +341,43 @@ def mlflow_upgrade_state(custom_api, expected_uid=None):
         conditions = {condition["type"]: condition for condition in resource["status"]["conditions"]}
         assert conditions["Migration"]["status"] == "True"
         assert conditions["Available"]["status"] == "True"
+        migration = conditions["Migration"]
+        generation = migration["observedGeneration"]
+        version_key = re.sub(r"[^a-zA-Z0-9]", "", resource["status"]["version"]).lower().removeprefix("v")
+        earlier_job = re.match(r"Migration Job (\S+) from an earlier desired generation ", migration["message"])
+        identity["migration_job"] = (
+            earlier_job[1] if earlier_job else f"mlflow-mg-{version_key}-g{generation}"
+        )
         evidence("mlflow-migration", {
             "identity": identity, "conditions": conditions,
         })
         identity["available_at"] = conditions["Available"]["lastTransitionTime"]
     return identity
+
+
+def owned_by_mlflow(resource, mlflow_uid):
+    return any(
+        owner.controller and owner.kind == "MLflow" and owner.uid == mlflow_uid
+        for owner in resource.metadata.owner_references or []
+    )
+
+
+def verify_migration_rollup_suspension(state, identity, cronjob):
+    job_name = identity["migration_job"]
+    job = state["batch_api"].read_namespaced_job(
+        job_name, state["namespace"], _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
+    )
+    assert owned_by_mlflow(job, identity["mlflow_uid"]), f"Migration Job {job_name} has the wrong MLflow owner"
+    assert job.status and job.status.succeeded, f"Migration Job {job_name} did not succeed"
+    annotations = job.metadata.annotations or {}
+    recorded_uid = annotations.get(SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION)
+    # An upgrade that introduces rollups can create the CronJob after the migration Job.
+    if recorded_uid is None and cronjob.metadata.creation_timestamp >= job.metadata.creation_timestamp:
+        return
+    assert recorded_uid == cronjob.metadata.uid, (
+        f"Migration Job {job_name} recorded rollup CronJob UID {recorded_uid!r}, "
+        f"expected {cronjob.metadata.uid!r}"
+    )
 
 
 def _check_rollup_snapshot(snapshot, assessment_partitions, stage, *, before_day):

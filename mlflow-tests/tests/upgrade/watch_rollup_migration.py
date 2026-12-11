@@ -4,12 +4,14 @@ import argparse
 import json
 
 from kubernetes import client, config
+from kubernetes.client.exceptions import ApiException
 from packaging.version import Version
 
 from mlflow_tests.utils.wait import wait_until
 
 from ..actions.job_utils import JOB_API_REQUEST_TIMEOUT_SECONDS
 from ..actions.trace_rollups_actions import MLFLOW_API_GROUP, MLFLOW_API_PLURAL, MLFLOW_API_VERSION
+from .rollup_upgrade import SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION, owned_by_mlflow
 from .trace_rollups import (
     ISOLATED_ROLLUP_TIMING,
     MIGRATION_OBSERVATION_KEY,
@@ -22,16 +24,6 @@ from .utils import KUBERNETES_TRANSIENT_RETRY_RULES, normalize_mlflow_version
 MIGRATION_JOB_SELECTOR = (
     "mlflow.opendatahub.io/migration-job=true,mlflow.opendatahub.io/migration-instance=mlflow"
 )
-SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION = (
-    "mlflow.opendatahub.io/migration-suspended-rollup-cronjob-uid"
-)
-
-
-def _owned_by_mlflow(resource, mlflow_uid):
-    return any(
-        owner.controller and owner.kind == "MLflow" and owner.uid == mlflow_uid
-        for owner in resource.metadata.owner_references or []
-    )
 
 
 def _job_result(job):
@@ -48,7 +40,7 @@ def _job_result(job):
 def observe_migration(batch, namespace, mlflow_uid, cronjob_uid, timeout):
     def read_cronjob():
         cronjob = _read_rollup_cronjob(batch, namespace)
-        if cronjob.metadata.uid != cronjob_uid or not _owned_by_mlflow(cronjob, mlflow_uid):
+        if cronjob.metadata.uid != cronjob_uid or not owned_by_mlflow(cronjob, mlflow_uid):
             raise RuntimeError("The original MLflow-owned rollup CronJob was replaced or lost ownership")
         if _rollup_schedule(cronjob) != (
             ISOLATED_ROLLUP_TIMING["schedule"], ISOLATED_ROLLUP_TIMING["timeZone"]
@@ -62,7 +54,7 @@ def observe_migration(batch, namespace, mlflow_uid, cronjob_uid, timeout):
             label_selector=MIGRATION_JOB_SELECTOR,
             _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
         ).items
-        return {job.metadata.uid: job for job in jobs if _owned_by_mlflow(job, mlflow_uid)}
+        return {job.metadata.uid: job for job in jobs if owned_by_mlflow(job, mlflow_uid)}
 
     if read_cronjob().spec.suspend:
         raise RuntimeError("The rollup CronJob must be unsuspended before the upgrade")
@@ -115,6 +107,44 @@ def observe_migration(batch, namespace, mlflow_uid, cronjob_uid, timeout):
     return observe()
 
 
+def _publish_observation(core, workspace, handoff, dataset, observation):
+    @wait_until(
+        description="publishing rollup migration evidence",
+        timeout=30,
+        retry_rules={
+            **KUBERNETES_TRANSIENT_RETRY_RULES,
+            ApiException: lambda error: (
+                error.status == 409 or KUBERNETES_TRANSIENT_RETRY_RULES[ApiException](error)
+            ),
+        },
+    )
+    def publish() -> bool:
+        published = read_rollup_handoff(core, workspace)
+        if published is None:
+            raise RuntimeError("The rollup upgrade handoff disappeared during observation")
+        current, current_dataset = published
+        if current.metadata.uid != handoff.metadata.uid or current_dataset != dataset:
+            raise RuntimeError("The rollup upgrade handoff changed during observation")
+
+        evidence = current.data.get(MIGRATION_OBSERVATION_KEY)
+        if evidence:
+            if json.loads(evidence) == observation:
+                return True
+            raise RuntimeError("The rollup upgrade handoff already contains different migration evidence")
+
+        core.patch_namespaced_config_map(
+            current.metadata.name, workspace,
+            {
+                "metadata": {"resourceVersion": current.metadata.resource_version},
+                "data": {MIGRATION_OBSERVATION_KEY: json.dumps(observation)},
+            },
+            _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
+        )
+        return True
+
+    publish()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--namespace", required=True, help="namespace of the MLflow workloads")
@@ -139,14 +169,7 @@ def main():
         client.BatchV1Api(), args.namespace, mlflow["metadata"]["uid"],
         dataset["schedule_isolation"]["cronjob_uid"], args.timeout,
     )
-    core.patch_namespaced_config_map(
-        handoff.metadata.name, args.workspace,
-        {
-            "metadata": {"resourceVersion": handoff.metadata.resource_version},
-            "data": {MIGRATION_OBSERVATION_KEY: json.dumps(observation)},
-        },
-        _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
-    )
+    _publish_observation(core, args.workspace, handoff, dataset, observation)
     print(f"Observed rollup suspension and resumption across Job {observation['migration_job']}.")
 
 

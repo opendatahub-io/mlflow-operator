@@ -54,6 +54,7 @@ from .rollup_upgrade import (
     seed_baseline,
     verify_baseline,
     verify_initial_rollups,
+    verify_migration_rollup_suspension,
 )
 from .utils import (
     KUBERNETES_TRANSIENT_RETRY_RULES,
@@ -552,6 +553,7 @@ def _verify_rhoai_upgrade(test_context: TestContext, dataset: dict) -> None:
         _verify_rhoai_schema(connection, target=True)
         cronjob = prepare_rollup_cronjob(state)
         assert (cronjob.spec.schedule, cronjob.spec.time_zone) == DEFAULT_SCHEDULE
+        verify_migration_rollup_suspension(state, target_identity, cronjob)
         verify_baseline(test_context, dataset)
         name = _await_scheduled_rollup(state)
         with _isolated_rollup_schedule(state):

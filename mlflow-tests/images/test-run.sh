@@ -619,7 +619,7 @@ declare -A _TEST_CA_ENV_VALUES=()
 declare -A _TEST_CA_ENV_WAS_SET=()
 _TEST_CA_ENV_CAPTURED=false
 _CREATED_WORKSPACES=""  # tracks only namespaces created by this run (not pre-existing)
-_BOUND_WORKSPACES=""    # tracks workspace RoleBindings applied by this run
+_BOUND_WORKSPACES=""    # tracks workspace RoleBindings this run may have applied
 # Set to true after the first suite so subsequent suites skip re-deploying the operator.
 _OPERATOR_DEPLOYED=false
 
@@ -1184,12 +1184,13 @@ EOF
             [ "$(rollup_workspace_state "$ws")" != "owned" ]; then
             return 1
         fi
+        # Register cleanup before apply so a pending signal cannot skip this binding.
+        _BOUND_WORKSPACES="${_BOUND_WORKSPACES:+${_BOUND_WORKSPACES},}${ws}"
         kubectl create rolebinding "mlflow-permissions-${MLFLOW_NAME}" \
             --clusterrole=admin \
             --serviceaccount="${NAMESPACE}:${MLFLOW_SA_NAME}" \
             -n "$ws" \
             --dry-run=client -o yaml | kubectl apply -f - || return 1
-        _BOUND_WORKSPACES="${_BOUND_WORKSPACES:+${_BOUND_WORKSPACES},}${ws}"
     done
 
     kubectl create rolebinding "mlflow-permissions-${MLFLOW_NAME}" \

@@ -248,9 +248,15 @@ BACKEND_STORE=postgres REGISTRY_STORE=postgres DB_HOST=... DB_PASSWORD=... bash 
 
 ### Trace rollup upgrade on OpenShift
 
-Set `OPENSHIFT_TRACE_ROLLUP_UPGRADE=true` and use the same
-`upgrade_test_workspace` for both phases. Choose a fresh workspace name if either
-the primary or isolation namespace belongs to another workload.
+For both pre-upgrade and post-upgrade, set `OPENSHIFT_TRACE_ROLLUP_UPGRADE=true`,
+`BACKEND_STORE=postgres`, and `SKIP_INFRASTRUCTURE=false`. Leave `DB_HOST` unset
+in both your environment and `.env` so the harness selects its own PostgreSQL.
+Run pre-upgrade with `SKIP_CLEANUP=true` to preserve the deployment. Run
+post-upgrade with `SKIP_DEPLOYMENT=true` to reconnect to the PostgreSQL deployment
+preserved by pre-upgrade.
+
+Use the same `upgrade_test_workspace` for both phases. Choose a fresh workspace
+name if either the primary or isolation namespace belongs to another workload.
 The pre-upgrade phase publishes the rollup dataset and source version together
 in the workspace's `mlflow-upgrade-test-version` ConfigMap.
 

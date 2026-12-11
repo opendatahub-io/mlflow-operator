@@ -30,7 +30,9 @@ def test_restore_reconnects_with_a_fresh_forward_until_postgres_is_ready(monkeyp
     old_forward, failed_forward, new_forward = object(), object(), object()
     start_forward = Mock(side_effect=[(failed_forward, 15432), (new_forward, 25432)])
     stop_forward = Mock()
-    monkeypatch.setattr(actions, "_database_pod", Mock(return_value="postgres"))
+    pod = Mock(**{"metadata.name": "postgres", "status.phase": "Running"})
+    core_api = Mock()
+    core_api.list_namespaced_pod.side_effect = [Mock(items=[]), Mock(items=[pod]), Mock(items=[pod])]
     monkeypatch.setattr(actions, "_start_database_port_forward", start_forward)
     monkeypatch.setattr(actions, "_stop_database_port_forward", stop_forward)
     new_connection = MagicMock(closed=0)
@@ -40,7 +42,7 @@ def test_restore_reconnects_with_a_fresh_forward_until_postgres_is_ready(monkeyp
     monkeypatch.setattr(actions.psycopg2, "connect", connect)
     monkeypatch.setattr(actions, "_database_query", Mock(return_value="tracking"))
     state = {
-        "core_api": Mock(),
+        "core_api": core_api,
         "database": "tracking",
         "database_connection": old_connection,
         "database_port_forward": old_forward,
@@ -52,6 +54,7 @@ def test_restore_reconnects_with_a_fresh_forward_until_postgres_is_ready(monkeyp
     rollup_upgrade._restore_routing_probe(state, changes)
 
     old_connection.close.assert_called_once_with()
+    assert core_api.list_namespaced_pod.call_count == 3
     assert start_forward.call_args_list == [call("postgres"), call("postgres")]
     assert [attempt.kwargs["port"] for attempt in connect.call_args_list] == ["15432", "25432"]
     assert [attempt.args[0] for attempt in stop_forward.call_args_list if attempt.args[0] is not None] == [

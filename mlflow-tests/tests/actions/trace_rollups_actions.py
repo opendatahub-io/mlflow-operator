@@ -223,12 +223,6 @@ def _wait_for_seeded_trace_durations(
     return expected - duration_by_id.keys(), duration_by_id
 
 
-@wait_until(
-    description=f"a running PostgreSQL pod with label {POSTGRES_POD_LABEL!r}",
-    timeout=DATABASE_POD_TIMEOUT_SECONDS,
-    interval=POLL_INTERVAL_SECONDS,
-    until=lambda pod_name: pod_name is not None,
-)
 def _database_pod(core_api: client.CoreV1Api) -> str | None:
     pods = core_api.list_namespaced_pod(
         namespace=Config.MLFLOW_NAMESPACE, label_selector=POSTGRES_POD_LABEL,
@@ -242,6 +236,16 @@ def _database_pod(core_api: client.CoreV1Api) -> str | None:
         ),
         None,
     )
+
+
+@wait_until(
+    description=f"a running PostgreSQL pod with label {POSTGRES_POD_LABEL!r}",
+    timeout=DATABASE_POD_TIMEOUT_SECONDS,
+    interval=POLL_INTERVAL_SECONDS,
+    until=lambda pod_name: pod_name is not None,
+)
+def _wait_for_database_pod(core_api: client.CoreV1Api) -> str | None:
+    return _database_pod(core_api)
 
 
 def _backend_uses_harness_secret(env_vars: list[client.V1EnvVar] | None) -> bool:
@@ -591,7 +595,7 @@ def prepare_rollup_backend(test_context: TestContext) -> dict[str, Any]:
         pytest.fail("Tracking Deployment is not ready on the harness backend Secret")
 
     state.update(database=database, database_user=database_user)
-    _connect_rollup_database(state, backend_uri)
+    _connect_rollup_database(state, backend_uri, wait_for_pod=True)
     state["reconnect_database"] = lambda: _connect_rollup_database(state, backend_uri)
 
     state.update(
@@ -613,10 +617,13 @@ def _disconnect_rollup_database(state: dict[str, Any]) -> None:
     _stop_database_port_forward(state.pop("database_port_forward", None))
 
 
-def _connect_rollup_database(state: dict[str, Any], backend_uri: str) -> None:
+def _connect_rollup_database(
+    state: dict[str, Any], backend_uri: str, *, wait_for_pod: bool = False,
+) -> None:
     _disconnect_rollup_database(state)
     core_api = state["core_api"]
-    database_pod = _database_pod(core_api=core_api)
+    find_pod = _wait_for_database_pod if wait_for_pod else _database_pod
+    database_pod = find_pod(core_api)
     if not database_pod:
         raise RollupDatabaseUnavailable("Harness PostgreSQL pod was not found")
     port_forward, local_port = _start_database_port_forward(database_pod)

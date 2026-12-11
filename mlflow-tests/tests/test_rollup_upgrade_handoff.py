@@ -2,6 +2,8 @@
 
 import json
 import sys
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,8 +11,9 @@ import pytest
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 
+from mlflow_tests.utils.wait import wait_until
 from tests.constants.config import Config
-from tests.upgrade import trace_rollups, utils, watch_rollup_migration
+from tests.upgrade import rollup_upgrade, trace_rollups, utils, watch_rollup_migration
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -88,10 +91,13 @@ def test_rollup_reader_rejects_a_legacy_dataset_from_a_different_source():
         trace_rollups.read_rollup_handoff(core, "workspace")
 
 
-def test_observer_adds_evidence_to_the_published_configmap(monkeypatch):
+@pytest.mark.parametrize("response", ["success", "rejected", "accepted", "dataset_changed", "other_evidence"])
+def test_observer_adds_evidence_to_the_published_configmap(monkeypatch, response):
     core = Mock()
     core.read_namespaced_config_map.return_value = client.V1ConfigMap(
-        metadata=client.V1ObjectMeta(name=Config.UPGRADE_VERSION_CONFIGMAP_NAME, resource_version="123"),
+        metadata=client.V1ObjectMeta(
+            name=Config.UPGRADE_VERSION_CONFIGMAP_NAME, uid="handoff", resource_version="123",
+        ),
         data={
             Config.UPGRADE_VERSION_CONFIGMAP_KEY: "3.17",
             trace_rollups.ROLLUP_DATASET_KEY: json.dumps({
@@ -102,24 +108,117 @@ def test_observer_adds_evidence_to_the_published_configmap(monkeypatch):
     )
     custom = Mock()
     custom.get_cluster_custom_object.return_value = {"metadata": {"uid": "mlflow-uid"}}
-    observation = {"cronjob_uid": "rollups", "migration_job_uid": "migration"}
+    observation = {"cronjob_uid": "rollups", "migration_job_uid": "migration", "migration_job": "job"}
+    observe = Mock(return_value=observation)
     monkeypatch.setattr(sys, "argv", ["observer", "--namespace", "mlflow", "--workspace", "workspace"])
     monkeypatch.setattr(watch_rollup_migration.config, "load_kube_config", Mock())
     monkeypatch.setattr(client, "CoreV1Api", Mock(return_value=core))
     monkeypatch.setattr(client, "CustomObjectsApi", Mock(return_value=custom))
     monkeypatch.setattr(client, "BatchV1Api", Mock())
+    monkeypatch.setattr(watch_rollup_migration, "observe_migration", observe)
     monkeypatch.setattr(
-        watch_rollup_migration, "observe_migration", Mock(return_value={**observation, "migration_job": "job"}),
+        watch_rollup_migration, "wait_until", lambda **kwargs: wait_until(**{**kwargs, "interval": 0}),
     )
+    if response != "success":
+        initial = core.read_namespaced_config_map.return_value
+        current = deepcopy(initial)
+        current.metadata.resource_version = "124"
+        if response == "accepted":
+            current.data[trace_rollups.MIGRATION_OBSERVATION_KEY] = json.dumps(observation)
+        elif response == "dataset_changed":
+            dataset = json.loads(current.data[trace_rollups.ROLLUP_DATASET_KEY])
+            dataset["schedule_isolation"]["cronjob_uid"] = "different"
+            current.data[trace_rollups.ROLLUP_DATASET_KEY] = json.dumps(dataset)
+        elif response == "other_evidence":
+            current.data[trace_rollups.MIGRATION_OBSERVATION_KEY] = json.dumps(
+                {**observation, "migration_job_uid": "different"},
+            )
+        core.read_namespaced_config_map.side_effect = [initial, initial, current]
+        core.patch_namespaced_config_map.side_effect = [ApiException(status=503), None]
 
-    watch_rollup_migration.main()
+    if response in {"dataset_changed", "other_evidence"}:
+        with pytest.raises(RuntimeError, match="handoff changed|different migration evidence"):
+            watch_rollup_migration.main()
+    else:
+        watch_rollup_migration.main()
 
+    observe.assert_called_once()
+    assert core.patch_namespaced_config_map.call_count == (2 if response == "rejected" else 1)
     name, workspace, patch = core.patch_namespaced_config_map.call_args.args
     assert (name, workspace) == (Config.UPGRADE_VERSION_CONFIGMAP_NAME, "workspace")
-    assert patch["metadata"]["resourceVersion"] == "123"
-    assert json.loads(patch["data"][trace_rollups.MIGRATION_OBSERVATION_KEY]) == {
-        **observation, "migration_job": "job",
+    assert patch["metadata"]["resourceVersion"] == ("124" if response == "rejected" else "123")
+    assert json.loads(patch["data"][trace_rollups.MIGRATION_OBSERVATION_KEY]) == observation
+
+
+@pytest.mark.parametrize(
+    ("message", "job_name"),
+    [
+        ("Migration for generation 2 completed successfully", "mlflow-mg-3170-g2"),
+        (
+            "Migration Job mlflow-mg-3170-g1 from an earlier desired generation "
+            "completed successfully; generation 2 rollout is ready",
+            "mlflow-mg-3170-g1",
+        ),
+    ],
+)
+def test_upgrade_state_identifies_the_completed_migration_job(monkeypatch, message, job_name):
+    monkeypatch.setattr(rollup_upgrade, "evidence", Mock())
+    custom = Mock()
+    custom.get_cluster_custom_object.return_value = {
+        "metadata": {"uid": "instance"},
+        "status": {
+            "version": "v3.17.0",
+            "conditions": [
+                {"type": "Migration", "status": "True", "observedGeneration": 2, "message": message},
+                {"type": "Available", "status": "True", "lastTransitionTime": "2026-10-23T17:00:00Z"},
+            ],
+        },
     }
+    assert rollup_upgrade.mlflow_upgrade_state(custom) == {"mlflow_uid": "instance"}
+    assert rollup_upgrade.mlflow_upgrade_state(custom, "instance")["migration_job"] == job_name
+
+
+@pytest.mark.parametrize(
+    ("created_before_migration", "recorded_uid", "succeeded", "error"),
+    [
+        (True, "rollups", 1, None),
+        (True, None, 1, "recorded rollup CronJob UID None"),
+        (True, "different", 1, "recorded rollup CronJob UID 'different'"),
+        (False, None, 1, None),
+        (False, "different", 1, "recorded rollup CronJob UID 'different'"),
+        (False, None, 0, "did not succeed"),
+    ],
+)
+def test_post_upgrade_checks_migration_job_suspension(created_before_migration, recorded_uid, succeeded, error):
+    job_time = datetime(2026, 10, 23, tzinfo=timezone.utc)
+    cronjob_time = job_time + timedelta(minutes=-1 if created_before_migration else 1)
+    cronjob = SimpleNamespace(metadata=client.V1ObjectMeta(uid="rollups", creation_timestamp=cronjob_time))
+    job_name = "mlflow-mg-3170-g2"
+    owner = client.V1OwnerReference(
+        api_version="mlflow.opendatahub.io/v1", kind="MLflow", name="mlflow", uid="instance", controller=True,
+    )
+    annotations = (
+        {rollup_upgrade.SUSPENDED_ROLLUP_CRONJOB_UID_ANNOTATION: recorded_uid} if recorded_uid else {}
+    )
+    batch = Mock()
+    batch.read_namespaced_job.return_value = client.V1Job(
+        metadata=client.V1ObjectMeta(
+            name=job_name, creation_timestamp=job_time, owner_references=[owner], annotations=annotations,
+        ),
+        status=client.V1JobStatus(succeeded=succeeded),
+    )
+    state = {"batch_api": batch, "namespace": "applications"}
+    identity = {"migration_job": job_name, "mlflow_uid": "instance"}
+
+    if error:
+        with pytest.raises(AssertionError, match=error):
+            rollup_upgrade.verify_migration_rollup_suspension(state, identity, cronjob)
+    else:
+        rollup_upgrade.verify_migration_rollup_suspension(state, identity, cronjob)
+
+    batch.read_namespaced_job.assert_called_once_with(
+        job_name, "applications", _request_timeout=trace_rollups.JOB_API_REQUEST_TIMEOUT_SECONDS,
+    )
 
 
 def _rollup_cronjob(schedule, time_zone, resource_version):
