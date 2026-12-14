@@ -27,6 +27,8 @@ class Config:
     TRACE_PREPOPULATION_SOURCE_REVISION = os.getenv("TRACE_PREPOPULATION_SOURCE_REVISION", "").strip()
     TRACE_PREPOPULATION_SOURCE_IMAGE = os.getenv("TRACE_PREPOPULATION_SOURCE_IMAGE", "").strip()
     TRACE_ROLLUPS_ENABLED = os.getenv("trace_rollups_enabled", "false") == "true"
+    UPGRADE_TRACE_ROLLUPS_ENABLED = os.getenv("upgrade_trace_rollups_enabled", "false") == "true"
+    OPENSHIFT_TRACE_ROLLUP_UPGRADE = os.getenv("OPENSHIFT_TRACE_ROLLUP_UPGRADE", "false") == "true"
     MLFLOW_NAMESPACE = os.getenv("mlflow_namespace", "opendatahub")
     AWS_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID", "")
     AWS_SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "")

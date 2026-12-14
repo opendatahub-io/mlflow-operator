@@ -844,13 +844,13 @@ class MLflowDeployer:
                 "name": "mlflow",
                 "namespace": self.args.namespace
             },
-            "spec": {
-                "image": {
-                    "image": self.args.mlflow_image,
-                    "imagePullPolicy": self.mlflow_image_pull_policy()
-                }
-            }
+            "spec": {},
         }
+        if not self.args.use_operator_mlflow_image:
+            mlflow_cr["spec"]["image"] = {
+                "image": self.args.mlflow_image,
+                "imagePullPolicy": self.mlflow_image_pull_policy(),
+            }
 
         # Configure backend store
         if use_postgres_backend:
@@ -1480,6 +1480,8 @@ def main():
                        help="Kubernetes namespace")
     parser.add_argument("--mlflow-image", required=False,
                        help="Full MLflow image name and tag")
+    parser.add_argument("--use-operator-mlflow-image", action="store_true", default=False,
+                       help="Omit the MLflow custom resource image override")
     parser.add_argument("--mlflow-operator-image", default="quay.io/opendatahub/mlflow-operator:odh-stable",
                        help="Full MLflow operator image name and tag")
     parser.add_argument("--mlflow-url", default="",

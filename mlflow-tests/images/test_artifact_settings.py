@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -7,6 +8,7 @@ from xml.etree.ElementTree import parse
 
 import pytest
 
+from mlflow_tests.utils.workspace_names import isolation_workspace_name
 from test_write_harness_junit import (
     _mlflow_delete_commands,
     _write_executable,
@@ -28,6 +30,17 @@ def artifact_settings_harness(
             #!/bin/sh
             echo "$*" >> "$KUBECTL_LOG"
             case "$*" in
+                "get namespace "*"upgrade-test-workspace"*)
+                    if [ -f "$WORKSPACE_OWNERS_FILE" ]; then
+                        awk -F '|' -v namespace="$3" '$1 == namespace {print; exit}' "$WORKSPACE_OWNERS_FILE"
+                    fi
+                    ;;
+                "create -f -")
+                    manifest=$(cat)
+                    namespace=$(printf '%s\\n' "$manifest" | sed -n 's/^  name: "\\([^"]*\\)"/\\1/p')
+                    owner=$(printf '%s\\n' "$manifest" | sed -n 's/.*upgrade-test-workspace: "\\([^"]*\\)"/\\1/p')
+                    printf '%s|%s\\n' "$namespace" "$owner" >> "$WORKSPACE_OWNERS_FILE"
+                    ;;
                 *".spec.artifactsServer.enabled"*)
                     if [ "$CR_READ_EXIT" != "0" ]; then
                         echo 'Error from server (Forbidden): cannot get MLflow' >&2
@@ -99,6 +112,7 @@ def artifact_settings_harness(
             "MLFLOW_TEST_SUPPORTED_VERSION": "3.14",
             "SUPPORTED_MLFLOW_VERSION_RAW": "3.14.0",
             "CR_READ_EXIT": "0",
+            "WORKSPACE_OWNERS_FILE": str(tmp_path / "workspace-owners.log"),
             "CR_ARTIFACT_SETTINGS": "false|true",
             "CR_STATUS_READ_EXIT": "0",
             "CR_STATUS_ARTIFACTS_URL": "https://mlflow.example/mlflow-artifacts/api/2.0/mlflow-artifacts/artifacts",
@@ -404,3 +418,104 @@ def test_reused_upgrade_keeps_tracking_uri_shape(
     assert exported["artifacts_server"] == "false"
     assert exported["serve_artifacts"] == "true"
     assert exported["artifacts_server_gateway"] == "false"
+
+
+@pytest.mark.parametrize(
+    ("phase", "version", "openshift_rollup_upgrade", "expect_schedule"),
+    [
+        ("pre_upgrade", "", "true", False),
+        ("pre_upgrade", "3.14", "true", False),
+        ("pre_upgrade", "3.17", "true", False),
+        ("pre_upgrade", "3.17", "false", True),
+        ("", "3.17", "false", True),
+    ],
+)
+def test_fresh_rollup_schedule_override(
+    tmp_path: Path,
+    artifact_settings_harness: Callable[..., subprocess.CompletedProcess[str]],
+    phase: str,
+    version: str,
+    openshift_rollup_upgrade: str,
+    expect_schedule: bool,
+) -> None:
+    result = artifact_settings_harness(
+        {
+            "SKIP_DEPLOYMENT": "false",
+            "SKIP_INFRASTRUCTURE": "false",
+            "ARTIFACTS_SERVER": "false",
+            "ARTIFACTS_SERVER_GATEWAY": "false",
+            "ARTIFACT_BACKENDS": "s3",
+            "STORAGE_TYPE": "s3",
+            "BACKEND_STORE": "postgres",
+            "REGISTRY_STORE": "postgres",
+            "MLFLOW_TEST_SUPPORTED_VERSION": version,
+            "OPENSHIFT_TRACE_ROLLUP_UPGRADE": openshift_rollup_upgrade,
+        },
+        ("-m", phase) if phase else (),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    deploy = next(
+        line
+        for line in (tmp_path / "uv.log").read_text(encoding="utf-8").splitlines()
+        if "deploy.py" in line
+    )
+    assert ("--trace-rollups-smoke" in deploy.split()) == expect_schedule
+
+
+@pytest.mark.parametrize("length", [53, 54, 63])
+def test_rollup_upgrade_provisions_bounded_isolation_workspace(
+    tmp_path: Path,
+    artifact_settings_harness: Callable[..., subprocess.CompletedProcess[str]],
+    length: int,
+) -> None:
+    workspace = "a" * length
+    isolation = isolation_workspace_name(workspace)
+    assert re.fullmatch(r"[a-z][a-z0-9-]{0,61}[a-z0-9]", isolation)
+    if length == 53:
+        assert isolation == f"{workspace}-isolation"
+    else:
+        assert isolation != isolation_workspace_name(f"{workspace[:-1]}b")
+
+    result = artifact_settings_harness(
+        {
+            "OPENSHIFT_TRACE_ROLLUP_UPGRADE": "true",
+            "upgrade_test_workspace": f" {workspace} \t",
+        },
+        ("-m", "pre_upgrade"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    commands = (tmp_path / "kubectl.log").read_text(encoding="utf-8").splitlines()
+    owners = (tmp_path / "workspace-owners.log").read_text(encoding="utf-8").splitlines()
+    assert owners == [f"{workspace}|{workspace}", f"{isolation}|{workspace}"]
+    assert any(command.startswith("create rolebinding ") and f"-n {isolation} " in command for command in commands)
+
+
+@pytest.mark.parametrize("unowned", ["", "qe", "qe-isolation"])
+def test_rollup_post_upgrade_reuses_only_owned_workspaces(
+    tmp_path: Path,
+    artifact_settings_harness: Callable[..., subprocess.CompletedProcess[str]],
+    unowned: str,
+) -> None:
+    workspaces = ("qe", "qe-isolation")
+    owners = tmp_path / "workspace-owners.log"
+    owners.write_text(
+        "".join(f"{workspace}|{'other-owner' if workspace == unowned else 'qe'}\n" for workspace in workspaces),
+        encoding="utf-8",
+    )
+    result = artifact_settings_harness(
+        {"OPENSHIFT_TRACE_ROLLUP_UPGRADE": "true", "upgrade_test_workspace": "qe "},
+        ("-m", "post_upgrade"),
+    )
+    commands = (tmp_path / "kubectl.log").read_text(encoding="utf-8").splitlines()
+    if unowned:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"Namespace {unowned} is not owned by upgrade workspace qe" in result.stderr
+        assert not any(command.startswith(("create ", "apply ", "delete ")) for command in commands)
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "create -f -" not in commands
+        for workspace in workspaces:
+            assert any(
+                command.startswith("create rolebinding ") and f"-n {workspace} " in command
+                for command in commands
+            )

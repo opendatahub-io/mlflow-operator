@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 ROLLUPS_CRONJOB_NAME = "mlflow-trace-rollups"
 ROLLUPS_CONTAINER_NAME = "mlflow-trace-rollups"
+ROLLUPS_TEST_SCHEDULE = "0 0 29 2 *"
+ROLLUPS_TEST_TIME_ZONE = "Etc/UTC"
 DB_CREDENTIALS_SECRET_NAME = "mlflow-db-credentials"
 BACKEND_STORE_URI_SECRET_KEY = "backend-store-uri"
 BACKEND_STORE_ENV_NAME = "MLFLOW_BACKEND_STORE_URI"
@@ -71,6 +73,22 @@ ROLLUP_REBUILD_QUEUE_TABLE = "sql_trace_rollup_rebuild_queue"
 ROLLUP_PROBE_COLUMNS = ("sample_count", "sum_value", "max_value", "min_value")
 
 RollupProbeValues = dict[str, dict[str, int | float | None]]
+
+
+class RollupDatabaseUnavailable(RuntimeError):
+    """The harness cannot currently reach PostgreSQL."""
+
+
+def is_rollup_database_unavailable(error: psycopg2.Error, connection=None) -> bool:
+    if not isinstance(error, (psycopg2.InterfaceError, psycopg2.OperationalError)):
+        return False
+    code = error.pgcode
+    return (
+        bool(connection is not None and connection.closed)
+        or not code
+        or code.startswith("08")
+        or code in {"57P01", "57P02", "57P03"}
+    )
 
 
 def _seed_trace(
@@ -171,7 +189,7 @@ def _seed_trace_batch(
     return trace_ids, observed_latencies_ms, span_ids_by_trace_id
 
 
-def _expected_rollup_values(latencies_ms: list[int]) -> dict[str, int]:
+def expected_rollup_values(latencies_ms: list[int]) -> dict[str, int]:
     return {
         "trace_count": len(latencies_ms),
         "latency_sum": sum(latencies_ms),
@@ -205,15 +223,10 @@ def _wait_for_seeded_trace_durations(
     return expected - duration_by_id.keys(), duration_by_id
 
 
-@wait_until(
-    description=f"a running PostgreSQL pod with label {POSTGRES_POD_LABEL!r}",
-    timeout=DATABASE_POD_TIMEOUT_SECONDS,
-    interval=POLL_INTERVAL_SECONDS,
-    until=lambda pod_name: pod_name is not None,
-)
 def _database_pod(core_api: client.CoreV1Api) -> str | None:
     pods = core_api.list_namespaced_pod(
-        namespace=Config.MLFLOW_NAMESPACE, label_selector=POSTGRES_POD_LABEL
+        namespace=Config.MLFLOW_NAMESPACE, label_selector=POSTGRES_POD_LABEL,
+        _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
     )
     return next(
         (
@@ -223,6 +236,16 @@ def _database_pod(core_api: client.CoreV1Api) -> str | None:
         ),
         None,
     )
+
+
+@wait_until(
+    description=f"a running PostgreSQL pod with label {POSTGRES_POD_LABEL!r}",
+    timeout=DATABASE_POD_TIMEOUT_SECONDS,
+    interval=POLL_INTERVAL_SECONDS,
+    until=lambda pod_name: pod_name is not None,
+)
+def _wait_for_database_pod(core_api: client.CoreV1Api) -> str | None:
+    return _database_pod(core_api)
 
 
 def _backend_uses_harness_secret(env_vars: list[client.V1EnvVar] | None) -> bool:
@@ -261,7 +284,7 @@ def _start_database_port_forward(
     try:
         while time.monotonic() < deadline:
             if process.poll() is not None or process.stdout is None:
-                raise RuntimeError("Could not start the PostgreSQL port-forward")
+                raise RollupDatabaseUnavailable("Could not start the PostgreSQL port-forward")
             readable, _, _ = select.select([process.stdout], [], [], 0.2)
             if not readable:
                 continue
@@ -269,7 +292,7 @@ def _start_database_port_forward(
             match = forwarding_re.search(line)
             if match:
                 return process, int(match.group(1))
-        raise TimeoutError("Timed out starting the PostgreSQL port-forward")
+        raise RollupDatabaseUnavailable("Timed out starting the PostgreSQL port-forward")
     except Exception:
         _stop_database_port_forward(process)
         raise
@@ -293,6 +316,8 @@ def _postgres_ca_file(core_api: client.CoreV1Api, state: dict[str, Any]) -> str:
     configured_ca = Config.CA_BUNDLE
     if configured_ca and Path(configured_ca).is_file():
         return configured_ca
+    if ca_directory := state.get("database_ca_directory"):
+        return str(Path(ca_directory.name) / "postgres-ca-bundle.pem")
 
     config_map = core_api.read_namespaced_config_map(
         name="mlflow-ca-bundle", namespace=Config.MLFLOW_NAMESPACE
@@ -340,19 +365,22 @@ def _database_connection(
         connection_parameters["sslrootcert"] = _postgres_ca_file(core_api, state)
     try:
         connection = psycopg2.connect(**connection_parameters)
-    except (psycopg2.Error, ValueError):
-        raise RuntimeError(
-            "Could not connect to the harness PostgreSQL database"
-        ) from None
-    connection.autocommit = True
+    except (psycopg2.Error, ValueError) as exc:
+        if isinstance(exc, psycopg2.Error) and is_rollup_database_unavailable(exc):
+            raise RollupDatabaseUnavailable("Could not connect to the harness PostgreSQL database") from None
+        raise RuntimeError("Could not connect to the harness PostgreSQL database") from None
     try:
+        connection.autocommit = True
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT set_config('statement_timeout', %s, false)",
                 (f"{SQL_EXEC_TIMEOUT_SECONDS}s",),
             )
-    except psycopg2.Error:
+    except psycopg2.Error as exc:
+        unavailable = is_rollup_database_unavailable(exc, connection)
         connection.close()
+        if unavailable:
+            raise RollupDatabaseUnavailable("Lost the harness PostgreSQL connection during setup") from None
         raise RuntimeError(
             "Could not configure the harness PostgreSQL query timeout"
         ) from None
@@ -372,7 +400,9 @@ def _database_query(
             if cursor.description is None:
                 return ""
             rows = cursor.fetchall()
-    except psycopg2.Error:
+    except psycopg2.Error as exc:
+        if is_rollup_database_unavailable(exc, state["database_connection"]):
+            raise RollupDatabaseUnavailable("Lost the harness PostgreSQL connection during a query") from None
         raise RuntimeError("Trace-rollup database query failed") from None
 
     def format_value(value: Any) -> str:
@@ -391,6 +421,7 @@ def _mlflow_cr(custom_api: client.CustomObjectsApi) -> dict[str, Any]:
         version=MLFLOW_API_VERSION,
         plural=MLFLOW_API_PLURAL,
         name="mlflow",
+        _request_timeout=JOB_API_REQUEST_TIMEOUT_SECONDS,
     )
 
 
@@ -500,8 +531,8 @@ def _read_backend_uri(core_api: client.CoreV1Api, namespace: str) -> str:
         raise RuntimeError("Harness PostgreSQL Secret has an invalid encoded URI") from None
 
 
-def action_prepare_trace_rollups(test_context: TestContext) -> None:
-    """Capture the harness backend and verify tracking and CronJob wiring."""
+def prepare_rollup_backend(test_context: TestContext) -> dict[str, Any]:
+    """Open the harness tracking database, including on a pre-rollup MLflow source."""
     ClientManager.load_k8s_config()
     namespace = Config.MLFLOW_NAMESPACE
     core_api = client.CoreV1Api()
@@ -563,6 +594,59 @@ def action_prepare_trace_rollups(test_context: TestContext) -> None:
     ):
         pytest.fail("Tracking Deployment is not ready on the harness backend Secret")
 
+    state.update(database=database, database_user=database_user)
+    _connect_rollup_database(state, backend_uri, wait_for_pod=True)
+    state["reconnect_database"] = lambda: _connect_rollup_database(state, backend_uri)
+
+    state.update(
+        backend_secret_name=DB_CREDENTIALS_SECRET_NAME,
+        rollup_passes=0,
+        rollup_job_names=[],
+        test_created_job_names=[],
+        expected_rollup_passes=[],
+        api_metric_passes=[],
+        trace_status_passes=[],
+    )
+    return spec
+
+
+def _disconnect_rollup_database(state: dict[str, Any]) -> None:
+    connection = state.pop("database_connection", None)
+    if connection is not None:
+        connection.close()
+    _stop_database_port_forward(state.pop("database_port_forward", None))
+
+
+def _connect_rollup_database(
+    state: dict[str, Any], backend_uri: str, *, wait_for_pod: bool = False,
+) -> None:
+    _disconnect_rollup_database(state)
+    core_api = state["core_api"]
+    find_pod = _wait_for_database_pod if wait_for_pod else _database_pod
+    database_pod = find_pod(core_api)
+    if not database_pod:
+        raise RollupDatabaseUnavailable("Harness PostgreSQL pod was not found")
+    port_forward, local_port = _start_database_port_forward(database_pod)
+    state.update(database_pod=database_pod, database_port_forward=port_forward)
+    verified = False
+    try:
+        state["database_connection"] = _database_connection(
+            backend_uri=backend_uri, local_port=local_port, core_api=core_api, state=state,
+        )
+        database = state["database"]
+        current_database = _database_query(state=state, sql="SELECT current_database()")
+        if current_database != database:
+            pytest.fail(f"PostgreSQL connected to {current_database!r}, expected harness database {database!r}")
+        verified = True
+    finally:
+        if not verified:
+            _disconnect_rollup_database(state)
+
+
+def prepare_rollup_cronjob(state: dict[str, Any]) -> client.V1CronJob:
+    """Verify the live Job template uses the same harness PostgreSQL Secret."""
+    namespace = state["namespace"]
+    batch_api = state["batch_api"]
     try:
         cronjob = batch_api.read_namespaced_cron_job(
             name=ROLLUPS_CRONJOB_NAME, namespace=namespace
@@ -571,7 +655,7 @@ def action_prepare_trace_rollups(test_context: TestContext) -> None:
         if exc.status == 404:
             exc.reason = (
                 f"{exc.reason or 'Not Found'}\n"
-                "The eligible trace-rollup smoke test expected the MLflow operator to "
+                "Expected the MLflow operator to "
                 f"create CronJob {ROLLUPS_CRONJOB_NAME!r} in namespace {namespace!r}."
             )
         raise
@@ -591,8 +675,22 @@ def action_prepare_trace_rollups(test_context: TestContext) -> None:
     if not cronjob.metadata.uid:
         pytest.fail("Trace-rollup CronJob has no UID")
 
-    expected_schedule = "0 0 29 2 *"
-    expected_time_zone = "Etc/UTC"
+    assert cronjob.spec.suspend is not True, "Trace-rollup scheduling is suspended"
+    state["cronjob"] = cronjob
+    logger.info(
+        "Using harness PostgreSQL database %s; tracking and %s both reference Secret %s",
+        state["database"], ROLLUPS_CRONJOB_NAME, DB_CREDENTIALS_SECRET_NAME,
+    )
+    return cronjob
+
+
+def action_prepare_trace_rollups(test_context: TestContext) -> None:
+    """Verify the smoke deployment uses the non-firing rollup schedule."""
+    spec = prepare_rollup_backend(test_context)
+    state = test_context.trace_rollups_state
+    cronjob = prepare_rollup_cronjob(state)
+    expected_schedule = ROLLUPS_TEST_SCHEDULE
+    expected_time_zone = ROLLUPS_TEST_TIME_ZONE
     rollups_spec = spec.get("traceRollups") or {}
     if (
         rollups_spec.get("schedule") != expected_schedule
@@ -612,54 +710,11 @@ def action_prepare_trace_rollups(test_context: TestContext) -> None:
             f"time_zone={cronjob.spec.time_zone!r} (expected {expected_time_zone!r})"
         )
 
-    database_pod = _database_pod(core_api=core_api)
-    if not database_pod:
-        pytest.fail("Harness PostgreSQL pod was not found")
-    port_forward, local_port = _start_database_port_forward(database_pod)
     state.update(
-        {
-            "database": database,
-            "database_user": database_user,
-            "database_pod": database_pod,
-            "database_port_forward": port_forward,
-        }
-    )
-    state["database_connection"] = _database_connection(
-        backend_uri=backend_uri,
-        local_port=local_port,
-        core_api=core_api,
-        state=state,
-    )
-    current_database = _database_query(
-        state=state,
-        sql="SELECT current_database()",
-    )
-    if current_database != database:
-        pytest.fail(
-            f"PostgreSQL connected to {current_database!r}, expected harness database {database!r}"
-        )
-
-    state.update(
-        {
-            "backend_secret_name": DB_CREDENTIALS_SECRET_NAME,
-            "cronjob": cronjob,
-            "expected_schedule": expected_schedule,
-            "expected_time_zone": expected_time_zone,
-            "cronjob_schedule": cronjob.spec.schedule,
-            "cronjob_time_zone": cronjob.spec.time_zone,
-            "rollup_passes": 0,
-            "rollup_job_names": [],
-            "test_created_job_names": [],
-            "expected_rollup_passes": [],
-            "api_metric_passes": [],
-            "trace_status_passes": [],
-        }
-    )
-    logger.info(
-        "Using harness PostgreSQL database %s; tracking and %s both reference Secret %s",
-        database,
-        ROLLUPS_CRONJOB_NAME,
-        DB_CREDENTIALS_SECRET_NAME,
+        expected_schedule=expected_schedule,
+        expected_time_zone=expected_time_zone,
+        cronjob_schedule=cronjob.spec.schedule,
+        cronjob_time_zone=cronjob.spec.time_zone,
     )
 
 
@@ -693,7 +748,7 @@ def action_seed_trace_rollup_traces(test_context: TestContext) -> None:
             "end_time_ms": boundary_ms + MS_PER_DAY - 1,
         }
     )
-    state["expected"] = _expected_rollup_values(observed_latencies_ms)
+    state["expected"] = expected_rollup_values(observed_latencies_ms)
     state["expected_rollup_passes"].append(dict(state["expected"]))
     logger.info(
         "Seeded %s backdated traces in experiment %s; trace IDs: %s",
@@ -735,7 +790,7 @@ def action_seed_additional_trace_rollup_traces(test_context: TestContext) -> Non
     state["expected_span_ids_by_trace_id"].update(additional_span_ids_by_trace_id)
     latencies_by_day = state["trace_latencies_by_day"]
     latencies_by_day[_utc_day(additional_start_time_ms)].extend(observed_latencies_ms)
-    state["expected"] = _expected_rollup_values(
+    state["expected"] = expected_rollup_values(
         [latency for latencies in latencies_by_day.values() for latency in latencies]
     )
     state["expected_rollup_passes"].append(dict(state["expected"]))
@@ -1065,8 +1120,8 @@ def _delete_seeded_traces(
     logger.info("Cleaned up seeded traces in smoke experiment %s", experiment_id)
 
 
-def action_cleanup_trace_rollups(test_context: TestContext) -> None:
-    """Remove this smoke test's Jobs, source traces, and database rollup state."""
+def action_cleanup_trace_rollups(test_context: TestContext, *, preserve_dataset: bool = False) -> None:
+    """Release Jobs and connections, retaining data when handing it to an upgrade phase."""
     state = test_context.trace_rollups_state
     if not state:
         return
@@ -1081,7 +1136,7 @@ def action_cleanup_trace_rollups(test_context: TestContext) -> None:
                 f"Could not confirm deletion of rollup Job {job_name}: {exc}"
             )
 
-    experiment_id = state.get("experiment_id")
+    experiment_id = None if preserve_dataset else state.get("experiment_id")
     trace_ids = state.get("trace_ids")
     if experiment_id and cleanup_errors:
         logger.warning(
@@ -1130,10 +1185,8 @@ def action_cleanup_trace_rollups(test_context: TestContext) -> None:
         except Exception as exc:
             cleanup_errors.append(str(exc))
 
-    connection = state.pop("database_connection", None)
-    if connection is not None:
-        connection.close()
-    _stop_database_port_forward(state.pop("database_port_forward", None))
+    _disconnect_rollup_database(state)
+    state.pop("reconnect_database", None)
     ca_directory = state.pop("database_ca_directory", None)
     if ca_directory is not None:
         ca_directory.cleanup()

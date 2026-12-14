@@ -1,4 +1,4 @@
-"""MCP server registry upgrade coverage.
+"""MCP server registry and RHOAI trace-rollup upgrade coverage.
 
 Upstream MLflow (mlflow/mlflow) released the MCP server registry in 3.15,
 but OpenDataHub backported it into the 3.14 MLflow image it ships (see
@@ -22,6 +22,7 @@ from ..actions import (
 from ...shared import TestData, TestStep
 from ..shared.upgrade_state_3_15 import MCP_SERVER_STATE
 from ..phase_base import UpgradePhaseBase
+from ..trace_rollups import requires_openshift_upgrade, requires_postgres, seed_rollups
 from ..utils import get_upgrade_test_workspace
 from ..validations import validate_upgrade_mcp_servers
 
@@ -68,3 +69,8 @@ class TestMLflow315PreUpgrade(UpgradePhaseBase):
         self._execute_test_steps(test_data=test_data)
 
         logger.info(f"Test PASSED: {test_data.test_name}")
+
+    @requires_postgres
+    @requires_openshift_upgrade
+    def test_trace_rollup_openshift_upgrade(self) -> None:
+        seed_rollups(self.test_context, source_gate="3.14")

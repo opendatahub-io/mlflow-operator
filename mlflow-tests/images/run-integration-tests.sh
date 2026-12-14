@@ -42,6 +42,8 @@
 #   MLFLOW_TEST_SUPPORTED_VERSION
 #                               override the version used to select upgrade datasets
 #   upgrade_test_workspace      namespace used by upgrade pre/post phases
+#   OPENSHIFT_TRACE_ROLLUP_UPGRADE  enable OpenShift trace rollup upgrade coverage
+#   OPENSHIFT_TRACE_ROLLUP_AGING    enable optional aging checks in that coverage
 
 set -euo pipefail
 
@@ -121,6 +123,8 @@ for name in \
   AWS_DEFAULT_REGION \
   MLFLOW_TEST_SUPPORTED_VERSION \
   upgrade_test_workspace \
+  OPENSHIFT_TRACE_ROLLUP_UPGRADE \
+  OPENSHIFT_TRACE_ROLLUP_AGING \
   TRACE_PREPOPULATION_IMAGE \
   TRACE_PREPOPULATION_SOURCE_REVISION \
   TRACE_PREPOPULATION_SOURCE_IMAGE; do

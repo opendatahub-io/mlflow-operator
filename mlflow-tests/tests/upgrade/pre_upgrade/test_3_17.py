@@ -1,4 +1,4 @@
-"""Skill Registry upgrade coverage.
+"""Skill Registry and trace-rollup upgrade coverage.
 
 No upstream MLflow release includes the Skill Registry yet. OpenDataHub ships it in the 3.17
 MLflow image (see config/component_metadata.yaml), so this file is gated at 3.17 and only
@@ -24,6 +24,7 @@ from ...shared import TestData, TestStep
 from ...validations import validate_no_error
 from ..shared.upgrade_state_3_17 import SKILL_REGISTRY_OCI_STATE, SKILL_REGISTRY_STATE
 from ..phase_base import UpgradePhaseBase
+from ..trace_rollups import requires_postgres, seed_rollups
 from ..utils import get_upgrade_test_workspace
 from ..validations import (
     validate_registered_upgrade_skill_versions,
@@ -107,3 +108,7 @@ class TestMLflow317PreUpgrade(UpgradePhaseBase):
         self._execute_test_steps(test_data=test_data)
 
         logger.info(f"Test PASSED: {test_data.test_name}")
+
+    @requires_postgres
+    def test_trace_rollup_preservation(self) -> None:
+        seed_rollups(self.test_context, source_gate="3.17")
