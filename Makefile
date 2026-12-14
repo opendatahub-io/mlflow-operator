@@ -146,6 +146,10 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	"$(GOLANGCI_LINT)" config verify
 
+# Manifest lint profiles for kube-linter (one lint-manifests/<profile>
+# target per deployment context; see hack/lint-manifests.mk).
+include hack/lint-manifests.mk
+
 ##@ Build
 
 .PHONY: build

@@ -1,0 +1,294 @@
+# kube-linter configuration — evidence-based adaptation of the attributed baseline.
+#
+# Attribution: OpenDataHub operator `.kube-linter.yaml`
+#   https://raw.githubusercontent.com/opendatahub-io/opendatahub-operator/4558b26044ce3ed76719e6fb3461357decb5a0b6/.kube-linter.yaml
+#   revision 4558b26044ce3ed76719e6fb3461357decb5a0b6 (2026-01-22)
+#
+# Adapted for mlflow-operator (RHAI-136829, epic RHAI-51210) from the rendered
+# manifests: the operator kustomize roots (config/base, config/overlays/odh,
+# config/overlays/rhoai — the `make deploy-to-platform` deployment contexts)
+# plus the charts/mlflow operand chart rendered with the four CI-documented
+# value sets from test/scripts/verify-manifests.sh (direct SQLite URIs,
+# secretKeyRef URIs, trace archival, dedicated artifact server). Every
+# deviation from the baseline is recorded inline below.
+#
+# Validated against kube-linter v0.8.3 (module golang.stackrox.io/kube-linter),
+# Kustomize v5.7.1 (the repository's own pin), and Helm v4.3.2.
+
+checks:
+  # Default checks are not automatically added; only the explicit list below runs.
+  doNotAutoAddDefaults: true
+  # All built-ins are not added; omissions are deliberate, per check.
+  addAllBuiltIn: false
+
+  include:
+    # ===========================================================================
+    # CONTAINER SECURITY - Privilege & Isolation
+    # (clean on every rendered profile: the manager container and every chart
+    # workload container set allowPrivilegeEscalation=false, capabilities drop
+    # ALL, readOnlyRootFilesystem=true, runAsNonRoot=true,
+    # seccompProfile=RuntimeDefault)
+    # ===========================================================================
+    - "privileged-container"              # No privileged mode (bypasses all security)
+    - "privilege-escalation-container"    # Prevent allowPrivilegeEscalation=true
+    - "run-as-non-root"                   # Enforce runAsNonRoot (CWE-250)
+    - "host-network"                      # No host network namespace sharing
+    - "host-pid"                          # No host PID namespace sharing
+    - "host-ipc"                          # No host IPC namespace sharing
+    - "docker-sock"                       # No docker.sock mount (container escape)
+    - "sensitive-host-mounts"             # No mounting /, /etc, /sys, /proc, etc.
+    - "writable-host-mount"               # Host mounts must be readOnly
+    - "no-read-only-root-fs"              # Enforce readOnlyRootFilesystem
+    - "drop-net-raw-capability"           # Drop NET_RAW (packet crafting)
+    - "unsafe-proc-mount"                 # Prevent procMount=Unmasked
+    - "unsafe-sysctls"                    # Block dangerous sysctls
+
+    # ===========================================================================
+    # RBAC & ACCESS CONTROL
+    # `cluster-admin-role-binding` and `wildcard-in-rules` are clean on every
+    # rendered profile. The two risk-signal checks whose only findings here
+    # are the operator's documented grants (see the precise enumeration in
+    # the exclusion record below) are excluded with evidence.
+    # ===========================================================================
+    - "cluster-admin-role-binding"        # CIS 5.1.1: Restrict cluster-admin
+    - "access-to-secrets"                 # CIS 5.1.2: Limit secret access (excluded below, re-armable)
+    - "wildcard-in-rules"                 # CIS 5.1.3: No wildcards in RBAC
+    - "access-to-create-pods"             # CIS 5.1.4: Restrict pod creation (excluded below, re-armable)
+    - "no-system-group-binding"           # Custom check, defined below
+    - "sa-subject-namespace"              # Custom check, defined below
+    - "sa-subject-exists"                 # Custom check, defined below
+
+    # ===========================================================================
+    # SECRET MANAGEMENT
+    # `env-var-secret` is clean on every rendered profile. `read-secret-from-
+    # env-var` is excluded below: the chart's secretKeyRef URIs are the
+    # deliberate secure path for backend connection strings.
+    # ===========================================================================
+    - "env-var-secret"                    # No secrets in env vars (use secretKeyRef)
+    - "read-secret-from-env-var"          # CIS 5.4.1: Prefer mounted secrets (excluded below, re-armable)
+
+    # ===========================================================================
+    # SERVICE ACCOUNT SECURITY
+    # (clean on every rendered profile: dedicated service accounts with
+    # explicit serviceAccountName everywhere)
+    # ===========================================================================
+    - "default-service-account"           # Don't use default SA (create dedicated)
+    - "non-existent-service-account"      # Validate SA exists
+
+    # ===========================================================================
+    # NETWORK SECURITY
+    # (clean on every rendered profile: ClusterIP Services only; the manager
+    # pods and every chart workload are covered by NetworkPolicies selecting
+    # the pod-template labels)
+    # ===========================================================================
+    - "privileged-ports"                  # No ports < 1024 (require root)
+    - "ssh-port"                          # Flag SSH exposure (port 22)
+    - "exposed-services"                  # No NodePort/LoadBalancer (use Ingress)
+    - "non-isolated-pod"                  # Require NetworkPolicy
+    # Cross-resource wiring guards. Silent on every rendered profile today:
+    # each chart profile renders workloads together with their Services and
+    # NetworkPolicies, and the ServiceMonitor resolves to the mlflow Service.
+    # They fire when a selector, service, or policy reference drifts.
+    - "dangling-service"                  # Service selectors must match a pod template
+    - "mismatching-selector"              # Selectors must not match nothing
+    - "dangling-networkpolicy"            # NetworkPolicy selectors must match pods
+    - "dangling-networkpolicypeer-podselector" # Policy peers must match pods
+    - "dangling-servicemonitor"           # ServiceMonitor must resolve to a Service
+
+    # ===========================================================================
+    # RELIABILITY & AVAILABILITY
+    # `no-liveness-probe`/`no-readiness-probe` are clean on the long-running
+    # workloads (manager, mlflow server, artifact server); their only findings
+    # are on one-shot CronJob containers, where probes are meaningless — that
+    # is check semantics, not a defect (see the exceptions proposed in the
+    # onboarding PR). `liveness-port`/`readiness-port` fire on the manager
+    # container: the probes target 8081 but the container declares no ports —
+    # an observed hygiene gap (HTTPGet still works; nothing cross-checks it).
+    # `unset-cpu-requirements`/`unset-memory-requirements` fire on the
+    # trace-rollups CronJob, whose traceRollups.resources default is {} — an
+    # observed hardening gap (the MLflow CR can set resources).
+    # ===========================================================================
+    - "no-liveness-probe"                 # Require liveness probes
+    - "no-readiness-probe"                # Require readiness probes
+    - "liveness-port"                     # Liveness probe port must be container-declared
+    - "readiness-port"                    # Readiness probe port must be container-declared
+    - "unset-cpu-requirements"            # Require CPU requests/limits
+    - "unset-memory-requirements"         # Require memory requests/limits
+    # Silent at current replica counts (every workload renders with 1 replica);
+    # guards the multi-replica paths the chart supports (e.g.
+    # artifactsServer.replicaCount > 1 with ReadWriteMany storage).
+    - "no-anti-affinity"                  # Multiple replicas without anti-affinity
+
+    # ===========================================================================
+    # NAMESPACE ISOLATION
+    # (clean on every rendered profile: the overlays namespace every object —
+    # opendatahub / redhat-ods-applications / the chart namespace value)
+    # ===========================================================================
+    - "use-namespace"                     # CIS 5.7.1, 5.7.4: Don't use default namespace
+
+    # ===========================================================================
+    # CONFIGURATION HYGIENE
+    # ===========================================================================
+    - "duplicate-env-var"                 # No duplicate env var names (last wins)
+
+    # ===========================================================================
+    # IMAGE SECURITY
+    # `latest-tag` is excluded below: the chart's `:latest` default is a
+    # placeholder the operator always overrides with the image from its own
+    # configuration or the MLflow CR (internal/controller/helm.go).
+    # ===========================================================================
+    - "latest-tag"                        # No 'latest' tag (excluded below, re-armable)
+
+    # ===========================================================================
+    # DELIBERATE OMISSIONS (from the candidate set considered, with evidence)
+    # - "no-rolling-update-strategy": fires only on (a) the manager
+    #   Deployment's absent strategy, which defaults to RollingUpdate, and
+    #   (b) the chart's deliberate `type: Recreate` when a ReadWriteOnce PVC
+    #   is attached (commented in templates/deployment.yaml — RWO volumes
+    #   cannot be shared between pods during a rolling update). Both are
+    #   non-defects; the check encodes a make-it-explicit preference.
+    # - "no-node-affinity": fires on every workload (affinity deliberately
+    #   unset — schedule anywhere); informational only.
+    # - "minimum-three-replicas": no workload here is intended to run 3
+    #   replicas; the artifact server's multi-replica path is guarded by
+    #   no-anti-affinity instead.
+    # - "job-ttl-seconds-after-finished": no Job objects render in any
+    #   profile (the DB migration Job is created at runtime by the operator;
+    #   the chart renders CronJobs only).
+    # ===========================================================================
+
+  exclude:
+    # -------------------------------------------------------------------------
+    # ADAPTATION RECORD — expected findings, excluded with evidence.
+    # Each exclusion keeps its include entry above deleted-able: re-arm by
+    # removing the line (the concern returns immediately).
+    #
+    # access-to-secrets / access-to-create-pods: both fire only on the
+    # operator's documented grants. The rendered secret grants are exactly
+    # three:
+    #   * chart ClusterRole `mlflow`: get/list/watch on secrets,
+    #     resourceNames-scoped to `mlflow-artifact-connection`
+    #     ("namespace-specific artifact storage credentials")
+    #   * manager ClusterRole (kubebuilder marker in
+    #     internal/controller/mlflow_controller.go): get/list/watch on
+    #     secrets, resourceNames-scoped to `mlflow-artifact-connection`
+    #     (asserted by internal/controller/helm_renderchart_test.go)
+    #   * manager namespace Role (config/rbac/namespace_role.yaml):
+    #     create/delete/get/list/patch/update/watch on secrets with NO
+    #     resourceNames scoping — deliberately unscoped. The Role's
+    #     documented function is managing MLflow deployment resources: the
+    #     operator renders and applies the operand chart and provisions
+    #     the operand's Secrets (including `mlflow-artifact-connection`)
+    #     itself, and `resourceNames` cannot scope `create` — the object
+    #     name does not exist yet at creation time.
+    # access-to-create-pods fires on the same namespace Role's operand
+    # management (create on deployments/jobs/cronjobs) — also the
+    # operator's documented function.
+    # What still guards the concern: RBAC is generated from kubebuilder
+    # markers and checked-in roles reviewed in code (`make manifests`,
+    # config/rbac/), the ClusterRole grants are verb- and resourceNames-
+    # scoped (verified on rendered output), and cluster-admin-role-binding
+    # + wildcard-in-rules stay enabled. Re-arm by removing the lines
+    # below: the namespace Role findings will then fire until its grants
+    # are narrowed or individually accepted.
+    # -------------------------------------------------------------------------
+    - "access-to-secrets"
+    - "access-to-create-pods"
+    # -------------------------------------------------------------------------
+    # read-secret-from-env-var: fires on the chart's backend/registry store
+    # URIs supplied via secretKeyRef env vars. This is the deliberate secure
+    # path (vs. plaintext URIs in the CR) for connection strings MLflow
+    # consumes as process environment; the mounted-secret alternative the
+    # check prefers is not supported for these values. Trade-off: a future
+    # secret leaked as a literal env value is still caught by env-var-secret
+    # (enabled above).
+    # -------------------------------------------------------------------------
+    - "read-secret-from-env-var"
+    # -------------------------------------------------------------------------
+    # latest-tag: fires only on the chart's default image value
+    # `quay.io/opendatahub/mlflow:latest`, a placeholder the operator always
+    # overrides — values["image"]["name"] is resolved from the operator's own
+    # image configuration or the MLflow CR spec in every deployment
+    # (internal/controller/helm.go, RenderChart). The rendered operator
+    # profiles pin real tags (replaced via kustomize from operator-params).
+    # Trade-off: a standalone `helm install` of the chart deploys the
+    # documented default image as-is, and a :latest tag introduced into the
+    # operator's own manager manifest would not be caught — both surface on
+    # review of the rendered profiles. Re-arm by removing this line.
+    # -------------------------------------------------------------------------
+    - "latest-tag"
+
+customChecks:
+  # Flags ClusterRoleBindings whose subjects include system:* groups
+  # (e.g. system:authenticated, system:unauthenticated). Clean on every
+  # rendered profile of this repository.
+  - name: "no-system-group-binding"
+    description: "Ensure ClusterRoleBindings do not target system groups"
+    remediation: "Remove references to system groups (e.g., system:authenticated, system:unauthenticated) from ClusterRoleBinding subjects"
+    template: "cel-expression"
+    scope:
+      objectKinds:
+        - ClusterRoleBinding
+    params:
+      check: |
+        has(object.subjects) && dyn(object.subjects).exists(s, s.kind == "Group" && s.name.startsWith("system:"))
+          ? "ClusterRoleBinding references system group"
+          : ""
+  # Flags ClusterRoleBindings with a ServiceAccount subject that has no
+  # namespace. The Kubernetes OpenAPI schema does not require it — the rule
+  # lives in API-server validation code, which rejects a ClusterRoleBinding
+  # with such a subject on apply. A RoleBinding subject without a namespace
+  # is VALID: it defaults to the binding's own namespace, so RoleBindings
+  # are out of scope for this check. Clean on every rendered profile of this
+  # repository (the overlays' namespace transformer completes the
+  # metrics-auth delegator fragment).
+  # CEL notes (cel-expression template, v0.8.3): the expression MUST return
+  # a string — empty means clean, non-empty is the finding message; the env
+  # types `object` as map(string, any), so comprehensions over object fields
+  # require a dyn() cast, as below.
+  - name: "sa-subject-namespace"
+    description: "ServiceAccount subjects in ClusterRoleBindings must have a namespace"
+    remediation: "Set subjects[].namespace for ServiceAccount subjects in ClusterRoleBindings, or compose the fragment under an overlay whose namespace transformer fills it"
+    template: "cel-expression"
+    scope:
+      objectKinds:
+        - ClusterRoleBinding
+    params:
+      check: |
+        has(object.subjects) && dyn(object.subjects).exists(s, s.kind == "ServiceAccount" && !has(s.namespace))
+          ? "ServiceAccount subject is missing its namespace — a ClusterRoleBinding with such a subject is rejected on apply"
+          : ""
+  # Flags RoleBindings/ClusterRoleBindings whose ServiceAccount subject names
+  # an identity no manifest in the lint corpus creates. Such a binding renders
+  # and schema-validates cleanly but grants nothing once applied. The
+  # skip-guard (no ServiceAccounts in the corpus at all → silent) keeps
+  # platform-managed fragments lintable. Clean on every rendered profile of
+  # this repository.
+  # CEL notes: besides the string-return and dyn() rules above, every map
+  # access on a possibly-absent key MUST be guarded by has() — a missing-key
+  # access is a CEL runtime error, and per the template's semantics an
+  # evaluation error fires on EVERY scoped object, not just the offending one.
+  - name: "sa-subject-exists"
+    description: "ServiceAccount subjects in role bindings must reference a ServiceAccount created by the linted manifests"
+    remediation: "Create the ServiceAccount in the same corpus (lint the full rendered deployment profile), fix the subject name or namespace, or remove the subject; platform-provided identities need explicit classification"
+    template: "cel-expression"
+    scope:
+      objectKinds:
+        - RoleBinding
+        - ClusterRoleBinding
+    params:
+      check: |
+        has(object.subjects)
+          && dyn(objects).exists(o, o.kind == "ServiceAccount")
+          && dyn(object.subjects).exists(s,
+               s.kind == "ServiceAccount"
+               && !dyn(objects).exists(o,
+                    o.kind == "ServiceAccount"
+                    && has(o.metadata)
+                    && o.metadata.name == s.name
+                    && (has(s.namespace)
+                        ? (has(o.metadata.namespace) && o.metadata.namespace == s.namespace)
+                        : (object.kind != "RoleBinding"
+                           || (has(object.metadata.namespace) && has(o.metadata.namespace) && o.metadata.namespace == object.metadata.namespace)))))
+          ? "ServiceAccount subject is not created by any manifest in this lint run — the binding grants nothing unless the identity exists elsewhere (platform-provided identities need classification)"
+          : ""
