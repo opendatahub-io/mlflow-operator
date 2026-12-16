@@ -120,6 +120,7 @@ def test_generated_file_cr_enables_split_serving_with_persistent_storage() -> No
 
 
 def test_kind_operator_deployment_applies_mlflow_url_override(tmp_path: Path) -> None:
+    (tmp_path / "overlays" / "kind").mkdir(parents=True)
     deployer = object.__new__(_DEPLOY_MODULE.MLflowDeployer)
     deployer.args = SimpleNamespace(
         namespace="opendatahub",
@@ -148,6 +149,7 @@ def test_kind_operator_deployment_applies_mlflow_url_override(tmp_path: Path) ->
 def test_kind_operator_deployment_preserves_image_when_not_overridden(
     tmp_path: Path, mlflow_image: str | None
 ) -> None:
+    (tmp_path / "overlays" / "kind").mkdir(parents=True)
     deployer = object.__new__(_DEPLOY_MODULE.MLflowDeployer)
     deployer.args = SimpleNamespace(
         namespace="opendatahub",

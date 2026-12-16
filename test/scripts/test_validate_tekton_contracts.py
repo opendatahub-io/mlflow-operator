@@ -506,7 +506,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
     def test_summary_cannot_pass_without_provenance(self):
         self.assertIn("konflux-provenance", self.workflow["jobs"]["summary"]["needs"])
 
-    def test_kind_overlay_never_pulls_the_manager_image(self):
+    def test_kind_overlay_pulls_manager_image_when_not_preloaded(self):
         patch = yaml.safe_load(
             (
                 REPO_ROOT
@@ -516,7 +516,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
         container = patch["spec"]["template"]["spec"]["containers"][0]
 
         self.assertEqual(container["name"], "manager")
-        self.assertEqual(container["imagePullPolicy"], "Never")
+        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
 
     def test_openshift_help_advertises_the_source_tree_sha(self):
         completed = subprocess.run(

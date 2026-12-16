@@ -7,7 +7,7 @@ spec:
     spec:
       containers:
       - name: manager
-        imagePullPolicy: Never
+        imagePullPolicy: IfNotPresent
         env:
         - name: WATCH_NAMESPACE
           valueFrom:
