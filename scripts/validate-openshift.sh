@@ -34,7 +34,7 @@ Required:
 Optional:
   --tests-image REF             Konflux tests image pinned by @sha256 digest
   --manifests-dir DIR           Tree extracted from --source-sha (default: repo root)
-  --manifest-tree-sha SHA       `git rev-parse <source-sha>:config` for the archive
+  --source-tree-sha SHA         `git rev-parse <source-sha>:config` for the archive
   --overlay NAME                Overlay under config/overlays (default: openshift)
   --namespace NAME              Validation namespace (default: mlflow-pr-<sha12>)
   --evidence-file PATH          Evidence JSON path (default: ./openshift-evidence-<sha>.json)
@@ -263,6 +263,9 @@ if [ "$render_only" = false ]; then
   if "$oc_bin" get mlflowoperator default-mlflowoperator >/dev/null 2>&1; then
     die "cluster already has default-mlflowoperator; refusing to reuse a shared cluster"
   fi
+  if "$oc_bin" get mlflow mlflow >/dev/null 2>&1; then
+    die "cluster already has MLflow/mlflow; refusing to adopt or delete an existing instance"
+  fi
 fi
 
 workdir="$(mktemp -d)"
@@ -293,6 +296,10 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Rendering the source-commit $overlay overlay ==="
+if [ -L "$manifests_dir/config" ] || \
+  [ -n "$(find "$manifests_dir/config" -type l -print -quit)" ]; then
+  die "candidate config must not contain symbolic links"
+fi
 cp -R "$manifests_dir/config" "$workdir/config"
 set_env_value "$workdir/config/base/params.env" "MLFLOW_OPERATOR_IMAGE" "$operator_image"
 set_env_value "$workdir/config/base/params.env" "MLFLOW_IMAGE" "$mlflow_image"
@@ -331,12 +338,16 @@ echo "=== Applying the $overlay overlay to $actual_server ==="
 ok "required CRDs are Established"
 
 ca_configmap="openshift-service-ca.crt"
-wait_until "service-ca CA ConfigMap $ca_configmap" 300 \
-  "$oc_bin" -n "$namespace" get configmap "$ca_configmap"
-ca_pem="$("$oc_bin" -n "$namespace" get configmap "$ca_configmap" -o 'jsonpath={.data.service-ca\.crt}')"
-[ -n "$ca_pem" ] || die "$ca_configmap does not contain service-ca.crt"
 ca_file="$workdir/service-ca.crt"
-printf '%s\n' "$ca_pem" > "$ca_file"
+service_ca_data_ready() {
+  local value
+  value="$("$oc_bin" -n "$namespace" get configmap "$ca_configmap" \
+    -o 'jsonpath={.data.service-ca\.crt}' 2>/dev/null || true)"
+  [ -n "$value" ] || return 1
+  printf '%s\n' "$value" > "$ca_file"
+}
+wait_until "service-ca.crt data in ConfigMap $ca_configmap" 300 service_ca_data_ready
+[ -s "$ca_file" ] || die "$ca_configmap does not contain service-ca.crt"
 
 wait_until "operator Deployment rollout" 600 \
   "$oc_bin" -n "$namespace" rollout status deployment/mlflow-operator-controller-manager --timeout=10s
@@ -354,7 +365,7 @@ assert_nonempty_eq "operator configured MLflow image" "$mlflow_image" \
   "$("$oc_bin" -n "$namespace" get deployment/mlflow-operator-controller-manager -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MLFLOW_IMAGE")].value}')"
 operator_pod="$(assert_pod_digest "$namespace" "control-plane=controller-manager" "operator" "$operator_image" | tail -n 1)"
 
-"$oc_bin" apply -f - <<'EOF'
+"$oc_bin" create -f - <<'EOF'
 apiVersion: components.platform.opendatahub.io/v1alpha1
 kind: MLflowOperator
 metadata:
@@ -410,7 +421,7 @@ path = Path(sys.argv[1])
 path.write_text("\n".join(line for line in path.read_text().splitlines() if line) + "\n")
 PY
 fi
-"$oc_bin" apply -f "$workdir/mlflow.yaml"
+"$oc_bin" create -f "$workdir/mlflow.yaml"
 
 wait_until "MLflow Deployment creation" 600 \
   "$oc_bin" -n "$namespace" get deployment mlflow
@@ -436,8 +447,25 @@ assert_service_monitor "$namespace" "mlflow-operator-controller-manager-metrics-
 assert_service_monitor "$namespace" "mlflow-metrics-monitor"
 
 mkdir -p "$(dirname "$evidence_file")"
-ocp_version="$("$oc_bin" version -o json 2>/dev/null | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data.get("openshiftVersion") or data.get("releaseClientVersion") or "unknown")')"
-kubernetes_version="$("$oc_bin" version -o json 2>/dev/null | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data.get("kubernetesVersion") or "unknown")')"
+version_json="$("$oc_bin" version -o json 2>/dev/null || true)"
+versions="$(printf '%s\n' "$version_json" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except (json.JSONDecodeError, ValueError):
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+server = data.get("serverVersion")
+if not isinstance(server, dict):
+    server = {}
+print(data.get("openshiftVersion") or "unknown")
+print(server.get("gitVersion") or "unknown")
+')" || versions=$'unknown\nunknown'
+ocp_version="$(printf '%s\n' "$versions" | sed -n '1p')"
+kubernetes_version="$(printf '%s\n' "$versions" | sed -n '2p')"
 recorded_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 python3 - "$evidence_file" "$recorded_at" "$actual_server" "$ocp_version" \
   "$kubernetes_version" "$source_sha" "$source_tree_sha" "$overlay" "$operator_image" \

@@ -161,6 +161,13 @@ def attestation_tag(image_repository: str, image_digest: str) -> str:
     return f"{image_repository}:sha256-{digest_hex}.att"
 
 
+def optional_attested_commit_sha(statement: dict[str, Any]) -> str:
+    try:
+        return attested_commit_sha(statement)
+    except ProvenanceError:
+        return ""
+
+
 def ensure_attestation_published(
     image_repository: str, image_digest: str, skopeo: str
 ) -> None:
@@ -188,7 +195,11 @@ def reject_stale_mutable_tag(
     statements: list[dict[str, Any]],
     source_sha: str,
 ) -> None:
-    attested = {attested_commit_sha(statement) for statement in statements}
+    attested = {
+        sha
+        for statement in statements
+        if (sha := optional_attested_commit_sha(statement))
+    }
     if source_sha in attested:
         return
     previous = sorted(sha for sha in attested if SHA_RE.fullmatch(sha))
@@ -592,14 +603,18 @@ def retry(
         try:
             return operation()
         except ProvenanceNotReady as exc:
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise
+            delay = min(poll_seconds, remaining)
             print(
                 f"   … {label} not ready (attempt {attempt}): {exc}; retrying in "
-                f"{poll_seconds}s",
+                f"{delay:g}s",
                 file=sys.stderr,
             )
-            time.sleep(poll_seconds)
+            time.sleep(delay)
+            if time.monotonic() >= deadline:
+                raise
 
 
 def parse_args() -> argparse.Namespace:

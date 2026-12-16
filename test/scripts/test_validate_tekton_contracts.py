@@ -29,6 +29,12 @@ PIPELINE_PATH = "pipeline/multi-arch-container-build.yaml"
 
 class TektonSourceContractTest(unittest.TestCase):
     def setUp(self):
+        repository = mock.patch.dict(
+            os.environ,
+            {"GITHUB_REPOSITORY": "opendatahub-io/mlflow-operator"},
+        )
+        repository.start()
+        self.addCleanup(repository.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name).resolve()
         workflow_dir = self.root / ".github/workflows"
@@ -142,6 +148,13 @@ class TektonSourceContractTest(unittest.TestCase):
         param["value"] = value
         path.write_text(yaml.safe_dump(document, sort_keys=False))
 
+    def _replace_cel_expression(self, path: Path, expression: str) -> None:
+        document = yaml.safe_load(path.read_text())
+        document["metadata"]["annotations"][
+            "pipelinesascode.tekton.dev/on-cel-expression"
+        ] = expression
+        path.write_text(yaml.safe_dump(document, sort_keys=False))
+
     def _assert_rejected(self) -> None:
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             MODULE.resolve_targets()
@@ -202,6 +215,46 @@ class TektonSourceContractTest(unittest.TestCase):
 
         self.assertTrue(covered)
 
+    def test_branch_coverage_treats_a_cel_branch_as_a_literal(self):
+        for path in self._pipeline_paths():
+            self._replace_cel_expression(
+                path,
+                'event == "pull_request" && '
+                'target_branch == "release-*" && '
+                f'target_url == "{UPSTREAM_REPOSITORY}"',
+            )
+
+        covered, _ = MODULE.branch_coverage("release-1")
+        self.assertFalse(covered)
+
+        covered, _ = MODULE.branch_coverage("release-*")
+        self.assertTrue(covered)
+
+    def test_cel_trigger_rejects_extra_clauses(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                self._replace_cel_expression(
+                    path,
+                    'event == "pull_request" && '
+                    'target_branch == "main" && '
+                    'source_branch == "wip" && '
+                    f'target_url == "{UPSTREAM_REPOSITORY}"',
+                )
+                self._assert_rejected()
+
+    def test_cel_trigger_accepts_the_supported_conjunction_in_any_order(self):
+        for path in self._pipeline_paths():
+            self._replace_cel_expression(
+                path,
+                f'target_url == "{UPSTREAM_REPOSITORY}" && '
+                'event == "pull_request" && '
+                'target_branch == "main"',
+            )
+
+        targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator", "tests"})
+
     def test_go_require_versions_accepts_single_line_and_block_forms(self):
         directives = MODULE.go_require_versions(
             "module example.com/root\n\n"
@@ -214,6 +267,20 @@ class TektonSourceContractTest(unittest.TestCase):
         self.assertEqual(
             directives,
             {"example.com/api": "v1.2.3", "example.com/other": "v0.9.0"},
+        )
+
+    def test_go_replace_targets_accepts_single_line_and_block_forms(self):
+        targets = MODULE.go_replace_targets(
+            "module example.com/root\n\n"
+            "replace example.com/api => ./api\n\n"
+            "replace (\n"
+            "    example.com/other => ../other\n"
+            ")\n"
+        )
+
+        self.assertEqual(
+            targets,
+            {"example.com/api": "./api", "example.com/other": "../other"},
         )
 
     def test_rhds_repository_branch_and_pipeline_resolver_are_supported(self):
@@ -295,16 +362,24 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertNotIn("PR_LABELS", self.workflow_text)
 
     def test_every_checkout_uses_the_expected_source_revision(self):
-        checkouts = 0
+        candidate_checkouts = 0
+        trusted_checkouts = 0
         for job in self.workflow["jobs"].values():
             for step in job.get("steps", []):
                 if not str(step.get("uses", "")).startswith("actions/checkout@"):
                     continue
-                checkouts += 1
-                self.assertEqual(
-                    step.get("with", {}).get("ref"), "${{ env.CHECKOUT_REF }}"
-                )
-        self.assertGreater(checkouts, 0)
+                if step.get("with", {}).get("path") == "trusted-base":
+                    trusted_checkouts += 1
+                    self.assertEqual(
+                        step.get("with", {}).get("ref"), "${{ github.base_ref }}"
+                    )
+                else:
+                    candidate_checkouts += 1
+                    self.assertEqual(
+                        step.get("with", {}).get("ref"), "${{ env.CHECKOUT_REF }}"
+                    )
+        self.assertGreater(candidate_checkouts, 0)
+        self.assertEqual(trusted_checkouts, 1)
 
     def test_skip_evaluation_consults_pipeline_run_branch_coverage(self):
         steps = {
@@ -316,6 +391,21 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertIn(
             "pyyaml", steps["Install static parser dependency"]["run"].lower()
         )
+
+    def test_skip_eligibility_uses_trusted_base_coverage(self):
+        steps = {
+            step["name"]: step
+            for step in self.workflow["jobs"]["check-skip"]["steps"]
+        }
+        run = steps["Evaluate skip condition"]["run"]
+
+        self.assertIn("Checkout trusted base policy", steps)
+        trusted = "python3 trusted-base/scripts/validate_tekton_contracts.py branch-coverage"
+        candidate = "python3 scripts/validate_tekton_contracts.py branch-coverage"
+        self.assertIn(trusted, run)
+        self.assertIn(candidate, run)
+        self.assertLess(run.index(trusted), run.index(candidate))
+        self.assertIn("The candidate removes Konflux PR build coverage", run)
 
     def test_openshift_evidence_stays_manual_and_environment_protected(self):
         workflow = yaml.safe_load(
@@ -341,8 +431,14 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertEqual(fetch["env"]["OVERLAY"], "${{ inputs.overlay }}")
         self.assertIn('"$RUNNER_TEMP/source/config/overlays/$OVERLAY"', fetch["run"])
         self.assertNotIn("${{ inputs.overlay }}", fetch["run"])
+        validate = steps["Validate OpenShift service CA and MLflow handoff"]
+        self.assertIn('if [ -n "$TESTS_IMAGE" ]', validate["run"])
+        self.assertIn('args+=(--tests-image "$TESTS_IMAGE")', validate["run"])
         self.assertEqual(workflow["env"]["TRUSTED_REGISTRY"], "${{ vars.TRUSTED_REGISTRY || 'quay.io/opendatahub' }}")
         self.assertEqual(triggers["workflow_dispatch"]["inputs"]["overlay"]["default"], "openshift")
+        self.assertFalse(
+            triggers["workflow_dispatch"]["inputs"]["tests_image"]["required"]
+        )
 
     def test_openshift_inputs_reject_non_github_sources_and_untrusted_images(self):
         workflow = yaml.safe_load(
@@ -376,6 +472,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
             )
 
         self.assertEqual(validate().returncode, 0)
+        self.assertEqual(validate(TESTS_IMAGE="").returncode, 0)
         for updates in (
             {"SOURCE_REPOSITORY": "file:///tmp/repo"},
             {"OPERATOR_IMAGE": f"quay.io/untrusted/mlflow-operator@{digest}"},
@@ -399,6 +496,30 @@ class WorkflowSourceContractTest(unittest.TestCase):
 
     def test_summary_cannot_pass_without_provenance(self):
         self.assertIn("konflux-provenance", self.workflow["jobs"]["summary"]["needs"])
+
+    def test_kind_overlay_never_pulls_the_manager_image(self):
+        patch = yaml.safe_load(
+            (
+                REPO_ROOT
+                / ".github/test-infra/overlays/kind/manager-patch.yaml"
+            ).read_text()
+        )
+        container = patch["spec"]["template"]["spec"]["containers"][0]
+
+        self.assertEqual(container["name"], "manager")
+        self.assertEqual(container["imagePullPolicy"], "Never")
+
+    def test_openshift_help_advertises_the_source_tree_sha(self):
+        completed = subprocess.run(
+            [str(REPO_ROOT / "scripts/validate-openshift.sh"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("--source-tree-sha", completed.stdout)
+        self.assertNotIn("--manifest-tree-sha", completed.stdout)
 
     def test_openshift_script_rejects_invalid_identity_inputs(self):
         digest = "sha256:" + "a" * 64
@@ -431,16 +552,48 @@ class WorkflowSourceContractTest(unittest.TestCase):
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertIn(diagnostic, completed.stderr)
 
-    def test_render_only_failure_skips_cluster_diagnostics(self):
+    def _clean_manifest_tree(self, temp: Path) -> tuple[Path, str, str]:
         source_sha = subprocess.check_output(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True
         ).strip()
+        source_tree_sha = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", f"{source_sha}:config"],
+            text=True,
+        ).strip()
+        source = temp / "source"
+        source.mkdir()
+        archive = temp / "config.tar"
+        with archive.open("wb") as handle:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(REPO_ROOT),
+                    "archive",
+                    "--format=tar",
+                    source_sha,
+                    "config",
+                ],
+                stdout=handle,
+                check=True,
+            )
+        subprocess.run(
+            ["tar", "-xf", str(archive), "-C", str(source)],
+            check=True,
+        )
+        return source, source_sha, source_tree_sha
+
+    def test_render_only_failure_skips_cluster_diagnostics(self):
         digest = "sha256:" + "a" * 64
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
+            source, source_sha, source_tree_sha = self._clean_manifest_tree(temp)
             marker = temp / "oc-called"
+            kustomize_marker = temp / "kustomize-called"
             kustomize = temp / "kustomize"
-            kustomize.write_text("#!/usr/bin/env bash\nexit 1\n")
+            kustomize.write_text(
+                f"#!/usr/bin/env bash\necho called >> {kustomize_marker!s}\nexit 1\n"
+            )
             kustomize.chmod(0o755)
             oc = temp / "oc"
             oc.write_text(f"#!/usr/bin/env bash\necho called >> {marker!s}\nexit 1\n")
@@ -451,6 +604,10 @@ class WorkflowSourceContractTest(unittest.TestCase):
                     str(REPO_ROOT / "scripts/validate-openshift.sh"),
                     "--source-sha",
                     source_sha,
+                    "--source-tree-sha",
+                    source_tree_sha,
+                    "--manifests-dir",
+                    str(source),
                     "--operator-image",
                     f"quay.io/opendatahub/mlflow-operator@{digest}",
                     "--mlflow-image",
@@ -466,10 +623,115 @@ class WorkflowSourceContractTest(unittest.TestCase):
                 check=False,
             )
             oc_called = marker.exists()
+            kustomize_called = kustomize_marker.exists()
 
         self.assertNotEqual(completed.returncode, 0)
+        self.assertTrue(kustomize_called, "validation must reach the renderer")
         self.assertFalse(oc_called, "render-only failures must not contact a cluster")
         self.assertNotIn("OpenShift diagnostics", completed.stderr)
+
+    def test_render_only_rejects_a_symlinked_candidate_config(self):
+        digest = "sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            source, source_sha, source_tree_sha = self._clean_manifest_tree(temp)
+            outside = temp / "outside.env"
+            outside.write_text("MLFLOW_IMAGE=keep\n")
+            params_env = source / "config/base/params.env"
+            params_env.unlink()
+            params_env.symlink_to(outside)
+            kustomize_marker = temp / "kustomize-called"
+            kustomize = temp / "kustomize"
+            kustomize.write_text(
+                f"#!/usr/bin/env bash\necho called >> {kustomize_marker!s}\nexit 1\n"
+            )
+            kustomize.chmod(0o755)
+
+            completed = subprocess.run(
+                [
+                    str(REPO_ROOT / "scripts/validate-openshift.sh"),
+                    "--source-sha",
+                    source_sha,
+                    "--source-tree-sha",
+                    source_tree_sha,
+                    "--manifests-dir",
+                    str(source),
+                    "--operator-image",
+                    f"quay.io/opendatahub/mlflow-operator@{digest}",
+                    "--mlflow-image",
+                    f"quay.io/opendatahub/mlflow@{digest}",
+                    "--render-only",
+                    "--kustomize",
+                    str(kustomize),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            outside_text = outside.read_text()
+            kustomize_called = kustomize_marker.exists()
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("must not contain symbolic links", completed.stderr)
+        self.assertEqual(outside_text, "MLFLOW_IMAGE=keep\n")
+        self.assertFalse(kustomize_called)
+
+    def test_existing_mlflow_is_rejected_before_cluster_mutation(self):
+        digest = "sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            source, source_sha, source_tree_sha = self._clean_manifest_tree(temp)
+            oc_log = temp / "oc.log"
+            oc = temp / "oc"
+            oc.write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$*" >> {oc_log!s}\n'
+                'case "$*" in\n'
+                '  "whoami --show-server") echo "https://api.example.com:6443" ;;\n'
+                '  *"get clusteroperator service-ca"*) echo "True" ;;\n'
+                '  "get namespace "*) exit 1 ;;\n'
+                '  "get mlflowoperator default-mlflowoperator") exit 1 ;;\n'
+                '  "get mlflow mlflow") exit 0 ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n"
+            )
+            oc.chmod(0o755)
+            kustomize = temp / "kustomize"
+            kustomize.write_text("#!/usr/bin/env bash\nexit 1\n")
+            kustomize.chmod(0o755)
+
+            completed = subprocess.run(
+                [
+                    str(REPO_ROOT / "scripts/validate-openshift.sh"),
+                    "--source-sha",
+                    source_sha,
+                    "--source-tree-sha",
+                    source_tree_sha,
+                    "--manifests-dir",
+                    str(source),
+                    "--operator-image",
+                    f"quay.io/opendatahub/mlflow-operator@{digest}",
+                    "--mlflow-image",
+                    f"quay.io/opendatahub/mlflow@{digest}",
+                    "--expected-api-server",
+                    "https://api.example.com:6443",
+                    "--namespace",
+                    "mlflow-pr-test",
+                    "--kustomize",
+                    str(kustomize),
+                    "--oc",
+                    str(oc),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            calls = oc_log.read_text() if oc_log.exists() else ""
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("refusing to adopt or delete", completed.stderr)
+        self.assertNotIn("create", calls)
+        self.assertNotIn("apply", calls)
 
     def test_manual_dispatch_does_not_require_pr_only_provenance(self):
         provenance = self.workflow["jobs"]["konflux-provenance"]

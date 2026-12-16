@@ -138,22 +138,10 @@ def assert_pull_request_trigger(
     branch_patterns: list[str],
     repository_url: str,
 ) -> None:
-    annotations = (document.get("metadata") or {}).get("annotations") or {}
-    expression = annotations.get("pipelinesascode.tekton.dev/on-cel-expression")
-    if not isinstance(expression, str):
-        fail(f"{relative}: pull_request CEL trigger is missing")
-    normalized = " ".join(expression.split())
-    if "||" in normalized:
-        fail(f"{relative}: pull_request CEL trigger must not use an OR expression")
-    event = re.search(r'\bevent\s*==\s*"([^"]+)"', normalized)
-    target_url = re.search(r'\btarget_url\s*==\s*"([^"]+)"', normalized)
-    if not event or event.group(1) != "pull_request":
-        fail(f"{relative}: pull_request CEL trigger must require event == 'pull_request'")
-    branch = pull_request_target_branch(relative, document)
-    if not target_url:
-        fail(f"{relative}: pull_request CEL trigger must select target_url")
+    trigger = pull_request_trigger(relative, document)
+    branch = trigger["target_branch"]
     expected_url = canonical_github_repository_url(repository_url)
-    actual_url = canonical_github_repository_url(target_url.group(1))
+    actual_url = canonical_github_repository_url(trigger["target_url"])
     if actual_url != expected_url:
         fail(
             f"{relative}: pull_request CEL target_url is {actual_url!r}; "
@@ -168,7 +156,7 @@ def assert_pull_request_trigger(
         )
 
 
-def pull_request_target_branch(relative: str, document: dict[str, Any]) -> str:
+def pull_request_trigger(relative: str, document: dict[str, Any]) -> dict[str, str]:
     annotations = (document.get("metadata") or {}).get("annotations") or {}
     expression = annotations.get("pipelinesascode.tekton.dev/on-cel-expression")
     if not isinstance(expression, str):
@@ -176,10 +164,33 @@ def pull_request_target_branch(relative: str, document: dict[str, Any]) -> str:
     normalized = " ".join(expression.split())
     if "||" in normalized:
         fail(f"{relative}: pull_request CEL trigger must not use an OR expression")
-    target_branch = re.search(r'\btarget_branch\s*==\s*"([^"]+)"', normalized)
-    if not target_branch:
-        fail(f"{relative}: pull_request CEL trigger must select target_branch")
-    return target_branch.group(1)
+    fields: dict[str, str] = {}
+    for clause in normalized.split("&&"):
+        match = re.fullmatch(
+            r'(event|target_branch|target_url)\s*==\s*"([^"]*)"', clause.strip()
+        )
+        if not match:
+            fail(
+                f"{relative}: pull_request CEL trigger must contain only "
+                f"event/target_branch/target_url equalities, got {clause.strip()!r}"
+            )
+        name, value = match.groups()
+        if name in fields:
+            fail(f"{relative}: pull_request CEL trigger repeats {name!r}")
+        fields[name] = value
+    for required in ("event", "target_branch", "target_url"):
+        if required not in fields:
+            fail(
+                f"{relative}: pull_request CEL trigger must require {required} == "
+                f"a literal value"
+            )
+    if fields["event"] != "pull_request":
+        fail(f"{relative}: pull_request CEL trigger must require event == 'pull_request'")
+    return fields
+
+
+def pull_request_target_branch(relative: str, document: dict[str, Any]) -> str:
+    return pull_request_trigger(relative, document)["target_branch"]
 
 
 def branch_coverage(base_ref: str) -> tuple[bool, str]:
@@ -193,7 +204,7 @@ def branch_coverage(base_ref: str) -> tuple[bool, str]:
         if document.get("kind") != "PipelineRun":
             continue
         branch = pull_request_target_branch(relative, document)
-        if not fnmatch.fnmatchcase(base_ref, branch):
+        if base_ref != branch:
             not_covered.append(f"{relative} (targets {branch!r})")
     if not_covered:
         return False, (
@@ -951,6 +962,20 @@ def go_require_versions(text: str) -> dict[str, str]:
     return versions
 
 
+def go_replace_targets(text: str) -> dict[str, str]:
+    targets: dict[str, str] = {}
+    for block in re.finditer(r"(?ms)^replace\s*\((.*?)^\)", text):
+        for line in block.group(1).splitlines():
+            match = re.match(r"\s*(\S+)(?:\s+v\S+)?\s+=>\s+(\S+)", line)
+            if match:
+                targets[match.group(1)] = match.group(2)
+    for match in re.finditer(
+        r"(?m)^replace\s+(\S+)(?:\s+v\S+)?\s+=>\s+(\S+)\s*$", text
+    ):
+        targets[match.group(1)] = match.group(2)
+    return targets
+
+
 def assert_modules(operator_dockerfile: str) -> None:
     root_module, root_go = go_directive("go.mod")
     api_module, api_go = go_directive("api/go.mod")
@@ -964,11 +989,8 @@ def assert_modules(operator_dockerfile: str) -> None:
     requirements = go_require_versions(root_go_mod)
     if api_module not in requirements:
         fail(f"go.mod: expected a require directive for {api_module!r}")
-    replace = re.search(
-        rf"(?m)^replace\s+{re.escape(api_module)}\s+=>\s+\./api\s*$",
-        root_go_mod,
-    )
-    if not replace:
+    replace_targets = go_replace_targets(root_go_mod)
+    if replace_targets.get(api_module) != "./api":
         fail(f"go.mod: expected a local replace of {api_module!r} with ./api")
     for relative in ("go.sum", "api/go.sum"):
         if not (ROOT / relative).is_file() or (ROOT / relative).stat().st_size == 0:

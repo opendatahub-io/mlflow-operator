@@ -299,6 +299,7 @@ run_operator_integration() (
   local params_env="$ROOT/.github/test-infra/overlays/kind/params.env"
   local lock_dir="$ROOT/.git/konflux-build-simulator-params.lock"
   local lock_owned=false backup_dir=""
+  local params_snapshot_ready=false
   local tls_crt="$ROOT/.github/test-infra/overlays/kind/tls.crt"
   local tls_key="$ROOT/.github/test-infra/overlays/kind/tls.key"
   local tls_snapshot_ready=false tls_crt_preexisting=false tls_key_preexisting=false
@@ -316,9 +317,8 @@ run_operator_integration() (
     k -n "$namespace" logs deployment/mlflow --tail=100 >&2 2>&1 || true
   }
 
-  # Serialize checkouts that rewrite the shared overlay params. deploy.py
-  # renders params.env in place, so overlapping local runs could otherwise
-  # snapshot one another's half-written values.
+  # Serialize checkouts that snapshot the shared overlay params so overlapping
+  # local runs cannot race the snapshot or cleanup.
   acquire_params_lock() {
     local owner="" attempts=0
     while ! mkdir "$lock_dir" 2>/dev/null; do
@@ -368,7 +368,7 @@ run_operator_integration() (
   cleanup() {
     local status=$?
     trap - EXIT
-    if [ -n "$backup_dir" ] && [ -f "$backup_dir/params.env" ]; then
+    if [ "$params_snapshot_ready" = true ] && [ -f "$backup_dir/params.env" ]; then
       cp "$backup_dir/params.env" "$params_env" 2>/dev/null || true
     fi
     if [ -n "$private_kubeconfig" ]; then
@@ -398,6 +398,7 @@ run_operator_integration() (
   acquire_params_lock
   backup_dir="$(mktemp -d)"
   cp "$params_env" "$backup_dir/params.env"
+  params_snapshot_ready=true
   if [ -e "$tls_crt" ]; then
     cp "$tls_crt" "$backup_dir/tls.crt"
     tls_crt_preexisting=true

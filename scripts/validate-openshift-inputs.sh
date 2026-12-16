@@ -52,8 +52,10 @@ trusted_registry="${trusted_registry%/}"
   die "EXPECTED_API_SERVER must be a non-empty URL without whitespace"
 
 assert_trusted_image "OPERATOR_IMAGE" "$operator_image"
-assert_trusted_image "TESTS_IMAGE" "$tests_image"
 assert_trusted_image "MLFLOW_IMAGE" "$mlflow_image"
+if [ -n "$tests_image" ]; then
+  assert_trusted_image "TESTS_IMAGE" "$tests_image"
+fi
 assert_dns1123_label "NAMESPACE" "$namespace"
 assert_dns1123_label "OVERLAY" "$overlay"
 if [ -n "$storage_class" ]; then

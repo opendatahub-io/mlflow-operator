@@ -211,6 +211,44 @@ class StatementTest(unittest.TestCase):
         self.assertEqual(result, {"ready": True})
         self.assertEqual(calls, 3)
 
+    def test_retry_does_not_start_an_attempt_past_the_deadline(self):
+        calls = 0
+
+        def operation():
+            nonlocal calls
+            calls += 1
+            raise MODULE.ProvenanceNotReady("not published yet")
+
+        with (
+            mock.patch.object(
+                MODULE.time, "monotonic", side_effect=[0.0, 0.0, 10.0]
+            ),
+            mock.patch.object(MODULE.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(MODULE.ProvenanceNotReady):
+                MODULE.retry(operation, wait_seconds=10, poll_seconds=30, label="test")
+
+        self.assertEqual(calls, 1)
+        sleep.assert_called_once_with(10)
+
+    def test_retry_keeps_the_initial_attempt_when_waiting_is_disabled(self):
+        calls = 0
+
+        def operation():
+            nonlocal calls
+            calls += 1
+            raise MODULE.ProvenanceNotReady("not published yet")
+
+        with (
+            mock.patch.object(MODULE.time, "monotonic", side_effect=[0.0, 10.0]),
+            mock.patch.object(MODULE.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(MODULE.ProvenanceNotReady):
+                MODULE.retry(operation, wait_seconds=0, poll_seconds=30, label="test")
+
+        self.assertEqual(calls, 1)
+        sleep.assert_not_called()
+
     def test_decoded_dsse_statement(self):
         self.assertEqual(
             MODULE.decode_statement(envelope())["subject"], statement()["subject"]
@@ -273,6 +311,15 @@ class StatementTest(unittest.TestCase):
 
         with self.assertRaises(MODULE.ProvenanceError):
             self._select([envelope(changed)])
+
+    def test_auxiliary_attestation_without_commit_metadata_does_not_block_selection(self):
+        auxiliary = statement()
+        del auxiliary["predicate"]["invocation"]["environment"]
+
+        selected, result = self._select([envelope(auxiliary), envelope()])
+
+        self.assertEqual(selected, envelope())
+        self.assertEqual(result["sourceRevision"], SOURCE_SHA)
 
     @mock.patch.object(MODULE, "run_command")
     def test_attestation_presence_uses_the_legacy_att_tag(self, run_command):

@@ -33,7 +33,7 @@ simulator maps that to Docker's `linux/amd64`.
 
 | Job | What it proves |
 |---|---|
-| `Check Skip Condition` | Skips only when every changed path is known documentation. Unclassified paths run, and PR metadata cannot override the decision. |
+| `Check Skip Condition` | Reads PipelineRun branch coverage from a trusted base-branch checkout. Branches the base policy already excludes may skip; on a covered branch, a candidate that removes required coverage fails. Otherwise skips only when every changed path is known documentation. |
 | `Resolve Konflux Targets` | Parses every PR PipelineRun, maps the available operator/tests roles, and exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
 | `Static Build Contracts` | Tekton inputs, COPY sources, image content/entrypoint contracts, Go module alignment, supported-version alignment, ServiceMonitor scheme, generator delegation and Kind prerequisites. |
 | `Hermetic Build Preflight` | Populates one isolated module cache, then builds root `cmd/main.go` and the `api` module with `GOPROXY=off`. |
@@ -61,11 +61,14 @@ The helper checks:
   and target-branch annotations must retain the same Tekton substitutions, and
   its target branch must match the workflow's `main`, `rhoai-*` or `release-*`
   branch filter.
-- A pull request whose base branch is not built by every discovered PR
-  PipelineRun skips validation instead of waiting for images that Konflux will
-  never publish. This keeps `main`-only PR builds working in ODH while RHDS
-  forks whose PipelineRuns also build `rhoai-*` or `release-*` still validate
-  those pull requests.
+- The CEL trigger must be exactly the supported `event`, `target_branch` and
+  `target_url` equality conjunction; extra clauses or OR expressions fail.
+  Branch coverage compares the base ref with the literal CEL value.
+- A pull request whose base branch is not built by the base branch's discovered
+  PR PipelineRuns skips validation instead of waiting for images that Konflux
+  will never publish. That skip decision comes from the trusted base branch,
+  not the candidate: if the base policy covers the branch, a candidate that
+  removes required coverage fails instead of skipping.
 - Every PipelineRun uses resolver `git`, the expected external pipeline path,
   and the pipeline's single non-hermetic `linux/x86_64` platform. A multi-arch
   change must be reflected here deliberately. The resolver URL is therefore
@@ -173,9 +176,10 @@ whose workflow file has been changed.
 The workflow requires:
 
 - the exact 40-character candidate source SHA and a GitHub HTTPS repository URL;
-- the candidate operator, Konflux tests image and intended MLflow image, each
-  pinned by `@sha256` digest under the repository variable `TRUSTED_REGISTRY`
-  (default `quay.io/opendatahub`);
+- the candidate operator and intended MLflow image, each pinned by `@sha256`
+  digest under the repository variable `TRUSTED_REGISTRY` (default
+  `quay.io/opendatahub`), plus the Konflux tests image when the target
+  configuration has a tests role (that image is recorded, not executed);
 - the production overlay name under `config/overlays` (default `openshift`);
 - the exact `oc whoami --show-server` value for a disposable cluster; and
 - optionally a StorageClass for the MLflow PVC.
@@ -209,7 +213,10 @@ The rollout order is therefore:
 1. Merge this workflow change with `Build Validation Summary` still optional.
 2. Let the PR validation publish `konflux-provenance.json` for the candidate.
 3. Dispatch `OpenShift Validation Evidence` with that source SHA and with the
-   operator/tests digests from the artifact plus the intended MLflow digest.
+   operator digest from the artifact plus the intended MLflow digest. Include
+   the tests digest when the target configuration has a tests role; an
+   operator-only combined-pipeline fork omits `tests_image` because its
+   provenance artifact has no tests role.
 4. Attach the OpenShift artifact, then enable only `Build Validation Summary`
    as the required module check. Do not require the Kind job by itself.
 

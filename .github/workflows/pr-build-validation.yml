@@ -57,6 +57,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Checkout trusted base policy
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.base_ref }}
+          path: trusted-base
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Install static parser dependency
         run: |
           set -euo pipefail
@@ -84,11 +93,17 @@ jobs:
             echo "reason=manual dispatch" >> "$GITHUB_OUTPUT"
             echo "✅ Manual dispatch: validation will run"
           else
-            coverage="$(python3 scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF")"
-            if [[ "$coverage" == skip=true* ]]; then
-              printf '%s\n' "$coverage" >> "$GITHUB_OUTPUT"
-              printf '%s\n' "$coverage"
+            trusted_coverage="$(python3 trusted-base/scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF")"
+            if [[ "$trusted_coverage" == skip=true* ]]; then
+              printf '%s\n' "$trusted_coverage" >> "$GITHUB_OUTPUT"
+              printf '%s\n' "$trusted_coverage"
             else
+              coverage="$(python3 scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF")"
+              if [[ "$coverage" == skip=true* ]]; then
+                echo "❌ The candidate removes Konflux PR build coverage required by the base branch policy:" >&2
+                printf '%s\n' "$coverage" >&2
+                exit 1
+              fi
               decision="$(python3 scripts/pr_build_scope.py --base-ref "$BASE_REF")"
               printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
               printf '%s\n' "$decision"
@@ -181,6 +196,7 @@ jobs:
           set -euo pipefail
           python3 test/scripts/test_pr_build_scope.py
           python3 test/scripts/test_assert_openshift_manifests.py
+          python3 test/scripts/test_deploy_configuration.py
           python3 test/scripts/test_validate_tekton_contracts.py
           python3 test/scripts/test_verify_konflux_provenance.py
           test/scripts/test_summarize_pr_build.sh
