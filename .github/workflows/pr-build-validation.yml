@@ -93,7 +93,13 @@ jobs:
             echo "reason=manual dispatch" >> "$GITHUB_OUTPUT"
             echo "✅ Manual dispatch: validation will run"
           else
-            trusted_coverage="$(python3 trusted-base/scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF")"
+            trusted_script=trusted-base/scripts/validate_tekton_contracts.py
+            if [ -f "$trusted_script" ]; then
+              trusted_coverage="$(python3 "$trusted_script" branch-coverage --base-ref "$BASE_REF")"
+            else
+              echo "::warning::Trusted base branch predates the Konflux helper; reading its PipelineRuns with the candidate helper"
+              trusted_coverage="$(python3 scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF" --root trusted-base)"
+            fi
             if [[ "$trusted_coverage" == skip=true* ]]; then
               printf '%s\n' "$trusted_coverage" >> "$GITHUB_OUTPUT"
               printf '%s\n' "$trusted_coverage"

@@ -230,6 +230,11 @@ class TektonSourceContractTest(unittest.TestCase):
         covered, _ = MODULE.branch_coverage("release-*")
         self.assertTrue(covered)
 
+    def test_branch_coverage_can_read_an_external_checkout(self):
+        covered, _ = MODULE.branch_coverage("main", self.root)
+
+        self.assertTrue(covered)
+
     def test_cel_trigger_rejects_extra_clauses(self):
         for path in self._pipeline_paths():
             with self.subTest(path=path.name):
@@ -400,11 +405,15 @@ class WorkflowSourceContractTest(unittest.TestCase):
         run = steps["Evaluate skip condition"]["run"]
 
         self.assertIn("Checkout trusted base policy", steps)
-        trusted = "python3 trusted-base/scripts/validate_tekton_contracts.py branch-coverage"
+        trusted = 'python3 "$trusted_script" branch-coverage'
         candidate = "python3 scripts/validate_tekton_contracts.py branch-coverage"
+        self.assertIn(
+            "trusted_script=trusted-base/scripts/validate_tekton_contracts.py", run
+        )
         self.assertIn(trusted, run)
         self.assertIn(candidate, run)
         self.assertLess(run.index(trusted), run.index(candidate))
+        self.assertIn("--root trusted-base", run)
         self.assertIn("The candidate removes Konflux PR build coverage", run)
 
     def test_openshift_evidence_stays_manual_and_environment_protected(self):

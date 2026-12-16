@@ -193,14 +193,20 @@ def pull_request_target_branch(relative: str, document: dict[str, Any]) -> str:
     return pull_request_trigger(relative, document)["target_branch"]
 
 
-def branch_coverage(base_ref: str) -> tuple[bool, str]:
-    files = sorted(ROOT.glob(TEKTON_GLOB))
+def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]:
+    root = ROOT if root is None else root
+    files = sorted(root.glob(TEKTON_GLOB))
     if not files:
         fail(f"no Konflux PR PipelineRuns matched {TEKTON_GLOB}")
     not_covered: list[str] = []
     for path in files:
-        relative = str(path.relative_to(ROOT))
-        document = load_yaml(relative)
+        relative = str(path.relative_to(root))
+        try:
+            document = yaml.safe_load((root / relative).read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            fail(f"cannot parse {relative}: {exc}")
+        if not isinstance(document, dict):
+            fail(f"{relative} did not parse to a YAML mapping")
         if document.get("kind") != "PipelineRun":
             continue
         branch = pull_request_target_branch(relative, document)
@@ -1328,6 +1334,7 @@ def main() -> None:
     )
     parser.add_argument("role", nargs="?")
     parser.add_argument("--base-ref")
+    parser.add_argument("--root", type=Path)
     args = parser.parse_args()
 
     if args.command == "targets":
@@ -1341,7 +1348,7 @@ def main() -> None:
     elif args.command == "branch-coverage":
         if not args.base_ref:
             fail("branch-coverage requires --base-ref")
-        covered, reason = branch_coverage(args.base_ref)
+        covered, reason = branch_coverage(args.base_ref, args.root)
         print(f"skip={'false' if covered else 'true'}")
         print(f"reason={reason}")
     elif args.command == "static":
