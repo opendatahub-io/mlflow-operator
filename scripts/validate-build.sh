@@ -81,10 +81,12 @@ load_target() {
 }
 
 docker_platform() {
+  # Konflux platform entries carry runner sizes (linux-extra-fast/amd64,
+  # linux-m2xlarge/arm64); Docker only needs the architecture.
   local platform="${1%%,*}"
-  case "$platform" in
-    linux/x86_64|linux/amd64) printf '%s\n' linux/amd64 ;;
-    linux/aarch64|linux/arm64) printf '%s\n' linux/arm64 ;;
+  case "${platform##*/}" in
+    x86_64|amd64) printf '%s\n' linux/amd64 ;;
+    aarch64|arm64) printf '%s\n' linux/arm64 ;;
     *) die "unsupported Konflux build platform: $platform" ;;
   esac
 }

@@ -200,13 +200,28 @@ class TektonSourceContractTest(unittest.TestCase):
 
         self.assertEqual(set(targets), {"operator"})
 
-    def test_branch_coverage_requires_every_pipeline_run_to_trigger(self):
+    def test_branch_coverage_requires_at_least_one_matching_pipeline_run(self):
         covered, _ = MODULE.branch_coverage("main")
         self.assertTrue(covered)
 
         covered, reason = MODULE.branch_coverage("release-1")
         self.assertFalse(covered)
         self.assertIn("mlflow-operator-pull-request.yaml", reason)
+
+    def test_branch_coverage_tolerates_extra_branch_targeted_pipeline_runs(self):
+        operator, _ = self._pipeline_paths()
+        document = yaml.safe_load(operator.read_text())
+        annotations = document["metadata"]["annotations"]
+        annotations["pipelinesascode.tekton.dev/on-cel-expression"] = (
+            'event == "pull_request" && target_branch == "release-1" && '
+            f'target_url == "{UPSTREAM_REPOSITORY}"'
+        )
+        operator.write_text(yaml.safe_dump(document, sort_keys=False))
+
+        covered, reason = MODULE.branch_coverage("main")
+
+        self.assertTrue(covered)
+        self.assertIn("mlflow-tests-pull-request.yaml", reason)
 
     def test_branch_coverage_supports_operator_only_checkout(self):
         self._pipeline_paths()[1].unlink()
@@ -235,14 +250,31 @@ class TektonSourceContractTest(unittest.TestCase):
 
         self.assertTrue(covered)
 
-    def test_cel_trigger_rejects_extra_clauses(self):
+    def test_cel_trigger_tolerates_extra_konflux_clauses(self):
         for path in self._pipeline_paths():
             with self.subTest(path=path.name):
                 self._replace_cel_expression(
                     path,
                     'event == "pull_request" && '
                     'target_branch == "main" && '
-                    'source_branch == "wip" && '
+                    'target_url == "'
+                    f'{UPSTREAM_REPOSITORY}" && '
+                    'konflux_cluster == "stone-prod-p01" && '
+                    '!(issue_comment.c.body in ["/retest", "/cancel"]) && '
+                    'files.all.exists(x, !x.matches("docs/.*"))',
+                )
+
+        targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator", "tests"})
+
+    def test_cel_trigger_rejects_conflicting_literals(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                self._replace_cel_expression(
+                    path,
+                    'event == "pull_request" || event == "push" && '
+                    'target_branch == "main" && '
                     f'target_url == "{UPSTREAM_REPOSITORY}"',
                 )
                 self._assert_rejected()
@@ -321,6 +353,111 @@ class TektonSourceContractTest(unittest.TestCase):
 
         self.assertEqual(set(targets), {"operator", "tests"})
 
+    def test_rhds_plural_pipeline_path_is_supported(self):
+        for path in self._pipeline_paths():
+            document = yaml.safe_load(path.read_text())
+            for item in document["spec"]["pipelineRef"]["params"]:
+                if item["name"] == "pathInRepo":
+                    item["value"] = "pipelines/multi-arch-container-build.yaml"
+            path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+        targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator", "tests"})
+
+    def test_combined_rhds_pipeline_maps_to_the_operator_role(self):
+        operator, tests = self._pipeline_paths()
+        tests.unlink()
+        self._replace_param(
+            operator,
+            "output-image",
+            "quay.io/rhoai/odh-mlflow-operator-rhel9:odh-pr",
+        )
+
+        targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator"})
+        self.assertEqual(
+            targets["operator"]["image"],
+            "quay.io/rhoai/odh-mlflow-operator-rhel9:odh-pr",
+        )
+
+    def test_rhds_tests_role_is_derived_from_the_pipeline_name(self):
+        _, tests = self._pipeline_paths()
+        self._replace_param(
+            tests,
+            "output-image",
+            "quay.io/rhoai/pull-request-pipelines:mlflow-tests-{{revision}}",
+        )
+
+        targets = MODULE.resolve_targets()
+
+        self.assertIn("tests", targets)
+        self.assertEqual(
+            targets["tests"]["image"],
+            "quay.io/rhoai/pull-request-pipelines:mlflow-tests-{{revision}}",
+        )
+
+    def test_hermetic_pipeline_runs_are_accepted(self):
+        for path in self._pipeline_paths():
+            document = yaml.safe_load(path.read_text())
+            document["spec"]["params"].append(
+                {"name": "hermetic", "value": "true"}
+            )
+            path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+        targets = MODULE.resolve_targets()
+        MODULE.assert_tekton_contracts()
+
+        self.assertEqual(targets["operator"]["hermetic"], "true")
+
+    def test_invalid_hermetic_value_is_rejected(self):
+        path = self._pipeline_paths()[0]
+        document = yaml.safe_load(path.read_text())
+        document["spec"]["params"].append({"name": "hermetic", "value": "yes"})
+        path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+        self._assert_rejected()
+
+    def test_multi_arch_platforms_are_accepted_when_amd64_is_present(self):
+        platforms = ["linux/x86_64", "linux-m2xlarge/arm64"]
+        for path in self._pipeline_paths():
+            document = yaml.safe_load(path.read_text())
+            document["spec"]["params"].append(
+                {"name": "build-platforms", "value": list(platforms)}
+            )
+            path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+        MODULE.assert_tekton_contracts()
+
+        targets = MODULE.resolve_targets()
+        self.assertEqual(targets["operator"]["platforms"], platforms)
+
+    def test_platforms_without_amd64_are_rejected(self):
+        for path in self._pipeline_paths():
+            document = yaml.safe_load(path.read_text())
+            document["spec"]["params"].append(
+                {"name": "build-platforms", "value": ["linux-m2xlarge/arm64"]}
+            )
+            path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            MODULE.assert_tekton_contracts()
+
+    def test_mlflow_image_variable_accepts_any_digest_pinned_fallback(self):
+        for image in ("quay.io/opendatahub/mlflow", "quay.io/rhoai/mlflow"):
+            self.assertTrue(
+                MODULE.valid_mlflow_image_var(
+                    "${{ vars.MLFLOW_IMAGE || '" + image + "@sha256:" + "a" * 64 + "' }}"
+                )
+            )
+        for value in (
+            "${{ vars.MLFLOW_IMAGE || 'quay.io/opendatahub/mlflow:latest' }}",
+            "${{ vars.MLFLOW_IMAGE }}",
+            "quay.io/opendatahub/mlflow@sha256:" + "a" * 64,
+        ):
+            self.assertFalse(MODULE.valid_mlflow_image_var(value))
+
     def test_non_templated_revision_is_rejected_in_each_pipeline_run(self):
         for path in self._pipeline_paths():
             with self.subTest(path=path.name):
@@ -384,7 +521,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
                         step.get("with", {}).get("ref"), "${{ env.CHECKOUT_REF }}"
                     )
         self.assertGreater(candidate_checkouts, 0)
-        self.assertEqual(trusted_checkouts, 1)
+        self.assertEqual(trusted_checkouts, 2)
 
     def test_skip_evaluation_consults_pipeline_run_branch_coverage(self):
         steps = {
@@ -424,13 +561,16 @@ class WorkflowSourceContractTest(unittest.TestCase):
 
         self.assertEqual(set(triggers), {"workflow_dispatch"})
         evidence_job = workflow["jobs"]["evidence"]
-        self.assertEqual(
-            evidence_job["if"],
-            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
-        )
+        self.assertNotIn("if", evidence_job)
         self.assertEqual(evidence_job["environment"], "openshift-validation")
         self.assertEqual(evidence_job["permissions"], {"contents": "read"})
         steps = {step["name"]: step for step in evidence_job["steps"]}
+        guard = steps["Enforce default-branch dispatch"]
+        self.assertEqual(
+            guard["if"],
+            "github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
+        )
+        self.assertIn("exit 1", guard["run"])
         self.assertIn("Validate fixed inputs", steps)
         self.assertEqual(
             steps["Validate fixed inputs"]["run"],
@@ -505,6 +645,35 @@ class WorkflowSourceContractTest(unittest.TestCase):
 
     def test_summary_cannot_pass_without_provenance(self):
         self.assertIn("konflux-provenance", self.workflow["jobs"]["summary"]["needs"])
+    def test_summary_runs_the_trusted_gate_script(self):
+        summary = self.workflow["jobs"]["summary"]
+        steps = {step["name"]: step for step in summary["steps"]}
+
+        trusted = steps["Checkout trusted base policy"]
+        self.assertEqual(trusted["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(trusted["with"]["path"], "trusted-base")
+
+        run = steps["Check results"]["run"]
+        self.assertIn(
+            "trusted_script=trusted-base/scripts/summarize-pr-build.sh", run
+        )
+        self.assertIn('bash "$trusted_script"', run)
+        self.assertIn("bash scripts/summarize-pr-build.sh", run)
+        self.assertLess(
+            run.index('bash "$trusted_script"'),
+            run.index("bash scripts/summarize-pr-build.sh"),
+        )
+
+    def test_provenance_requires_a_cosign_verification_key(self):
+        steps = {
+            step["name"]: step
+            for step in self.workflow["jobs"]["konflux-provenance"]["steps"]
+        }
+
+        guard = steps["Require a configured cosign verification key"]
+        self.assertIn("KONFLUX_COSIGN_PUBLIC_KEY", guard["if"])
+        self.assertIn("exit 1", guard["run"])
+
 
     def test_kind_overlay_pulls_manager_image_when_not_preloaded(self):
         patch = yaml.safe_load(
@@ -753,7 +922,12 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertEqual(
             check_results["env"]["EVENT_NAME"], "${{ github.event_name }}"
         )
-        self.assertEqual(check_results["run"], "./scripts/summarize-pr-build.sh")
+        self.assertIn(
+            'bash "$trusted_script"', check_results["run"]
+        )
+        self.assertIn(
+            "bash scripts/summarize-pr-build.sh", check_results["run"]
+        )
 
 
 if __name__ == "__main__":

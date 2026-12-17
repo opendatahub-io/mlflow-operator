@@ -27,20 +27,26 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 TEKTON_GLOB = ".tekton/*pull-request.yaml"
 WORKFLOW_PATH = ".github/workflows/pr-build-validation.yml"
-PIPELINE_PATH = "pipeline/multi-arch-container-build.yaml"
+PIPELINE_PATHS = frozenset(
+    {
+        "pipeline/multi-arch-container-build.yaml",
+        "pipelines/multi-arch-container-build.yaml",
+    }
+)
 SOURCE_URL_PARAM = "{{source_url}}"
 REVISION_PARAM = "{{revision}}"
-MLFLOW_IMAGE_VAR = (
-    "${{ vars.MLFLOW_IMAGE || "
-    "'quay.io/opendatahub/mlflow@sha256:5a7e2a217634b5d73d6e707e79133fbcadb0277a9753c846ed58fa97220efc4c' }}"
+MLFLOW_IMAGE_VAR_PATTERN = re.compile(
+    r"^\$\{\{\s*vars\.MLFLOW_IMAGE\s*\|\|\s*'"
+    r"[^'\s@]+@sha256:[0-9a-f]{64}"
+    r"'\s*\}\}$"
 )
 PIPELINE_DEFAULTS: dict[str, Any] = {
     "hermetic": "false",
     "build-platforms": ["linux/x86_64"],
 }
-ROLE_BY_REPOSITORY = {
-    "mlflow-operator": "operator",
-    "mlflow-tests": "tests",
+ROLE_HINTS = {
+    "operator": ("mlflow-operator",),
+    "tests": ("mlflow-tests",),
 }
 
 
@@ -162,28 +168,21 @@ def pull_request_trigger(relative: str, document: dict[str, Any]) -> dict[str, s
     if not isinstance(expression, str):
         fail(f"{relative}: pull_request CEL trigger is missing")
     normalized = " ".join(expression.split())
-    if "||" in normalized:
-        fail(f"{relative}: pull_request CEL trigger must not use an OR expression")
     fields: dict[str, str] = {}
-    for clause in normalized.split("&&"):
-        match = re.fullmatch(
-            r'(event|target_branch|target_url)\s*==\s*"([^"]*)"', clause.strip()
-        )
-        if not match:
+    for name in ("event", "target_branch", "target_url"):
+        matches = re.findall(rf'\b{name}\s*==\s*"([^"]*)"', normalized)
+        if not matches:
             fail(
-                f"{relative}: pull_request CEL trigger must contain only "
-                f"event/target_branch/target_url equalities, got {clause.strip()!r}"
-            )
-        name, value = match.groups()
-        if name in fields:
-            fail(f"{relative}: pull_request CEL trigger repeats {name!r}")
-        fields[name] = value
-    for required in ("event", "target_branch", "target_url"):
-        if required not in fields:
-            fail(
-                f"{relative}: pull_request CEL trigger must require {required} == "
+                f"{relative}: pull_request CEL trigger must require {name} == "
                 f"a literal value"
             )
+        values = set(matches)
+        if len(values) > 1:
+            fail(
+                f"{relative}: pull_request CEL trigger compares {name} to "
+                f"multiple values: {sorted(values)!r}"
+            )
+        fields[name] = values.pop()
     if fields["event"] != "pull_request":
         fail(f"{relative}: pull_request CEL trigger must require event == 'pull_request'")
     return fields
@@ -198,6 +197,7 @@ def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]
     files = sorted(root.glob(TEKTON_GLOB))
     if not files:
         fail(f"no Konflux PR PipelineRuns matched {TEKTON_GLOB}")
+    matches: list[str] = []
     not_covered: list[str] = []
     for path in files:
         relative = str(path.relative_to(root))
@@ -210,14 +210,19 @@ def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]
         if document.get("kind") != "PipelineRun":
             continue
         branch = pull_request_target_branch(relative, document)
-        if base_ref != branch:
+        if base_ref == branch:
+            matches.append(relative)
+        else:
             not_covered.append(f"{relative} (targets {branch!r})")
-    if not_covered:
+    if not matches:
         return False, (
-            f"base branch {base_ref!r} is not built by the Konflux PR "
-            f"PipelineRuns: {', '.join(not_covered)}"
+            f"base branch {base_ref!r} is not built by any Konflux PR "
+            f"PipelineRun: {', '.join(not_covered)}"
         )
-    return True, f"Konflux PR PipelineRuns build base branch {base_ref!r}"
+    return True, (
+        f"Konflux PR PipelineRuns build base branch {base_ref!r}: "
+        f"{', '.join(matches)}"
+    )
 
 
 def param_has_value(value: Any) -> bool:
@@ -236,6 +241,37 @@ def normalize_platforms(value: Any) -> list[str]:
     if not platforms:
         fail("build-platforms resolved to an empty list")
     return platforms
+
+
+def infer_role(
+    relative: str, image: str, tags: list[str], *, combined_candidate: bool
+) -> str | None:
+    """Derive the build role from the pipeline name and image, not one path.
+
+    ODH names the images after the role, while a combined RHDS PipelineRun can
+    publish ``odh-mlflow-operator-rhel9`` or push both roles through
+    ``pull-request-pipelines``. Image and tag hints win; the PipelineRun name
+    is the fallback; a repository with one PipelineRun is the combined build.
+    """
+    image_haystacks = (image.lower(), *(tag.lower() for tag in tags))
+    matches = {
+        role
+        for role, hints in ROLE_HINTS.items()
+        if any(hint in haystack for hint in hints for haystack in image_haystacks)
+    }
+    if len(matches) == 1:
+        return matches.pop()
+    name = relative.rsplit("/", 1)[-1].lower()
+    matches = {
+        role
+        for role, hints in ROLE_HINTS.items()
+        if any(hint in name for hint in hints)
+    }
+    if len(matches) == 1:
+        return matches.pop()
+    if combined_candidate:
+        return "operator"
+    return None
 
 
 def resolve_targets() -> dict[str, dict[str, Any]]:
@@ -296,19 +332,20 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
                 )
 
         image = str(params["output-image"])
-        repository = image.rsplit("/", 1)[-1].split("@", 1)[0].split(":", 1)[0]
-        role = next(
-            (
-                candidate
-                for suffix, candidate in ROLE_BY_REPOSITORY.items()
-                if repository == suffix or repository.endswith(f"-{suffix}")
-            ),
-            None,
+        declared_tags = params.get("additional-tags")
+        raw_tags = declared_tags if isinstance(declared_tags, list) else []
+        tag_values = [str(tag) for tag in raw_tags]
+        role = infer_role(
+            relative,
+            image,
+            tag_values,
+            combined_candidate=len(files) == 1,
         )
         if role is None:
             fail(
-                f"{relative}: unexpected PR image {image!r}; "
-                f"expected one of {sorted(ROLE_BY_REPOSITORY)}"
+                f"{relative}: cannot derive a build role from PR image {image!r}; "
+                f"expected an image, tag or PipelineRun name containing one of "
+                f"{sorted(ROLE_HINTS)}"
             )
         if role in targets:
             fail(f"duplicate Konflux PR target for role {role!r}: {relative}")
@@ -320,10 +357,11 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
                 ref_params[str(item["name"])] = str(item.get("value", ""))
         if pipeline_ref.get("resolver") != "git":
             fail(f"{relative}: expected a git pipelineRef resolver")
-        if ref_params.get("pathInRepo") != PIPELINE_PATH:
+        if ref_params.get("pathInRepo") not in PIPELINE_PATHS:
             fail(
                 f"{relative}: unexpected pipelineRef pathInRepo "
-                f"{ref_params.get('pathInRepo')!r}; expected {PIPELINE_PATH!r}"
+                f"{ref_params.get('pathInRepo')!r}; expected one of "
+                f"{sorted(PIPELINE_PATHS)}"
             )
 
         dockerfile = str(params["dockerfile"])
@@ -343,8 +381,11 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
             fail(f"{relative}: dockerfile escapes the repository: {dockerfile_path}")
 
         hermetic = str(params.get("hermetic", PIPELINE_DEFAULTS["hermetic"])).lower()
+        if hermetic not in ("true", "false"):
+            fail(
+                f"{relative}: hermetic must be 'true' or 'false', got {hermetic!r}"
+            )
         platforms = normalize_platforms(params.get("build-platforms"))
-        declared_tags = params.get("additional-tags")
         if declared_tags is None:
             tags: list[str] = []
         elif isinstance(declared_tags, list):
@@ -1242,6 +1283,10 @@ def assert_generator_delegation() -> None:
     )
 
 
+def valid_mlflow_image_var(value: Any) -> bool:
+    return isinstance(value, str) and MLFLOW_IMAGE_VAR_PATTERN.fullmatch(value) is not None
+
+
 def assert_runtime_contract() -> None:
     deploy = read_text(".github/actions/deploy/deploy.py")
     for flag in ("--skip-mlflow-cr", "--mlflow-operator-image", "--namespace"):
@@ -1250,10 +1295,11 @@ def assert_runtime_contract() -> None:
     workflow = load_yaml(WORKFLOW_PATH)
     workflow_environment = workflow.get("env") or {}
     mlflow_image = workflow_environment.get("MLFLOW_IMAGE")
-    if mlflow_image != MLFLOW_IMAGE_VAR:
+    if not valid_mlflow_image_var(mlflow_image):
         fail(
-            f"{WORKFLOW_PATH}: MLFLOW_IMAGE must come from the repository "
-            f"variable expression {MLFLOW_IMAGE_VAR!r}, got {mlflow_image!r}"
+            f"{WORKFLOW_PATH}: MLFLOW_IMAGE must be the repository variable "
+            "expression `${{ vars.MLFLOW_IMAGE || '<image>@sha256:<digest>' }}` "
+            f"with a digest-pinned fallback, got {mlflow_image!r}"
         )
     for job_name, job in (workflow.get("jobs") or {}).items():
         if isinstance(job, dict) and "MLFLOW_IMAGE" in (job.get("env") or {}):
@@ -1290,20 +1336,19 @@ def assert_tekton_contracts() -> None:
             f"context={target['context']} hermetic={target['hermetic']} "
             f"platforms={','.join(target['platforms'])}"
         )
-        if target["hermetic"] != "false":
+        normalized_platforms = {
+            platform.rsplit("/", 1)[-1].replace("x86_64", "amd64")
+            for platform in target["platforms"]
+        }
+        if "amd64" not in normalized_platforms:
             fail(
-                f"{role}: hermetic={target['hermetic']!r}; this simulator's offline "
-                "preflight assumes the PR pipeline is non-hermetic"
-            )
-        normalized_platforms = {platform.replace("x86_64", "amd64") for platform in target["platforms"]}
-        if normalized_platforms != {"linux/amd64"}:
-            fail(
-                f"{role}: build-platforms={target['platforms']!r}; expected the "
-                "odh-konflux-central default linux/x86_64"
+                f"{role}: build-platforms={target['platforms']!r}; the simulator "
+                "requires an amd64 platform to build the candidate locally"
             )
     ok(
-        f"Tekton resolves {len(targets)} single-platform non-hermetic "
-        "target(s) with existing Dockerfiles and build contexts"
+        f"Tekton resolves {len(targets)} target(s) with an amd64 platform, "
+        "existing Dockerfiles and build contexts; the offline preflight covers "
+        "both hermetic and non-hermetic modes"
     )
 
 

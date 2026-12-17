@@ -14,10 +14,12 @@ contracts those suites do not cover.
 The workflow resolves these values from `.tekton/*pull-request.yaml` on every
 run. Dockerfile paths are resolved relative to the Tekton `path-context` and
 then passed repo-relative to Docker, so neither the workflow nor the static
-checks hardcode a file name, repository, branch or Konflux pipeline URL. Roles
-come from the image repository name, so a fork may use its own registry path.
-The tests target is optional; a repository with one combined operator
-PipelineRun skips the tests-image job instead of failing target resolution.
+checks hardcode a file name, repository, branch or Konflux pipeline URL. A role
+is derived from the `output-image` and tag first, then from the PipelineRun file
+name, so a fork may use its own registry path (`odh-mlflow-operator-rhel9`,
+`pull-request-pipelines`) without renaming anything. The tests target is
+optional; a repository with one PipelineRun treats it as the combined operator
+build and skips the tests-image job instead of failing target resolution.
 
 | Target | PipelineRun | Image | Dockerfile | Context | Hermetic | Platforms |
 |---|---|---|---|---|---|---|
@@ -25,9 +27,12 @@ PipelineRun skips the tests-image job instead of failing target resolution.
 | MLflow tests | `.tekton/mlflow-tests-pull-request.yaml` | `quay.io/opendatahub/mlflow-tests:odh-pr` | `mlflow-tests/images/Dockerfile.konflux` | `.` | `false` (explicit) | `linux/x86_64` (pipeline default) |
 
 Both PipelineRuns delegate to
-`odh-konflux-central/pipeline/multi-arch-container-build.yaml`. Despite the
-pipeline name, its current default is one platform, `linux/x86_64`; the
-simulator maps that to Docker's `linux/amd64`.
+`odh-konflux-central/pipeline/multi-arch-container-build.yaml`; the validator
+accepts the `pipelines/` spelling used by `red-hat-data-services/konflux-central`
+as well. Despite the pipeline name, its current default is one platform,
+`linux/x86_64`; the simulator maps the first declared platform to Docker and
+requires that the resolved list contains an `amd64` entry, so a multi-arch list
+such as `linux/x86_64` + `linux-m2xlarge/arm64` is built locally for `amd64`.
 
 ## Jobs
 
@@ -69,10 +74,11 @@ The helper checks:
   will never publish. That skip decision comes from the trusted base branch,
   not the candidate: if the base policy covers the branch, a candidate that
   removes required coverage fails instead of skipping.
-- Every PipelineRun uses resolver `git`, the expected external pipeline path,
-  and the pipeline's single non-hermetic `linux/x86_64` platform. A multi-arch
-  change must be reflected here deliberately. The resolver URL is therefore
-  allowed to differ between ODH and RHDS.
+- Every PipelineRun uses resolver `git`, the `pipeline/` or `pipelines/`
+  external pipeline path, an explicit `hermetic` true/false value, and a
+  platform list that contains `amd64`. The resolver URL is allowed to differ
+  between ODH and RHDS, and hermetic pipelines are accepted because the offline
+  preflight populates its own module cache before building with `GOPROXY=off`.
 - Every local `COPY`/`ADD` source, including Dockerfile JSON-array operands,
   exists under the Tekton context; globs cannot escape it. `COPY --from=...`
   sources are checked by the image-content assertions instead.
@@ -130,10 +136,11 @@ gap:
    locate a digest; while the mutable tag still points at an older attested
    revision, the verifier keeps polling without accepting those claims, so the
    attestation and resolved digest remain the trust roots.
-2. When a trusted public key is configured, runs Cosign and validates the DSSE
-   payload returned from Cosign's verified output after first waiting for the
-   `.att` manifest to publish. Without a key, reads the `.att` OCI manifest and
-   treats its claims as unauthenticated registry data.
+2. Requires a trusted public key and runs Cosign against the DSSE payload
+   returned from Cosign's verified output after first waiting for the `.att`
+   manifest to publish. When the repository variable is not configured the job
+   fails before resolving any digest, so unauthenticated registry claims can
+   never be recorded as required evidence.
 3. Requires the resolved image digest to be an attestation subject and checks
    the attested commit SHA, source repository, PR number, target branch,
    `git-url`, `revision`, `output-image`, Dockerfile, context, hermetic mode,
@@ -146,14 +153,15 @@ This catches a PipelineRun that builds `main` while the simulator validates a
 PR, including a change to only one of the two PipelineRuns. A missing or wrong
 attestation is a hard failure; the check does not trust tag naming by itself.
 
-The registry also carries a Konflux signature. The verifier can validate it
-with `--cosign-public-key`; export the key from the Konflux cluster
+The registry also carries a Konflux signature. The workflow validates it with
+`--cosign-public-key`; export the key from the Konflux cluster
 (`openshift-pipelines/public-key`, key `cosign.pub`) and supply it as the
-repository variable `KONFLUX_COSIGN_PUBLIC_KEY`. Without a key the JSON records
-`signatureCryptographicallyVerified: false`, `provenanceClaimsVerified: false`,
-and `verificationSource: registry-attestation-unverified` so the limitation is
-explicit rather than reported as authenticated evidence. With a key, the claims
-come from the same DSSE envelope that Cosign verified. Key verification ignores
+required repository variable `KONFLUX_COSIGN_PUBLIC_KEY`. The standalone script
+can still run without a key and then records
+`signatureCryptographicallyVerified: false`, `provenanceClaimsVerified: false`
+and `verificationSource: registry-attestation-unverified`, but the workflow
+refuses that mode. With a key, the claims come from the same DSSE envelope that
+Cosign verified. Key verification ignores
 the public Rekor log because Konflux's private signing infrastructure does not
 publish every attestation there; `transparencyLogVerified` remains `false` and
 the trusted key is the authenticity anchor.
@@ -167,7 +175,8 @@ candidate correctly. Use the separate
 `.github/workflows/openshift-validation.yml` workflow before making
 `Build Validation Summary` a required module check.
 
-The job only runs from the repository default branch, and the protected
+The job fails from any ref other than the repository default branch instead of
+skipping, so a green run always means evidence was produced. The protected
 `openshift-validation` environment must also enforce a default-branch deployment
 policy and a required reviewer. Configure those environment protections before
 the first run; the YAML guard alone cannot protect a `workflow_dispatch` branch

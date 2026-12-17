@@ -235,6 +235,13 @@ jobs:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
+      - name: Require a configured cosign verification key
+        if: env.KONFLUX_COSIGN_PUBLIC_KEY == ''
+        run: |
+          set -euo pipefail
+          echo "::error::KONFLUX_COSIGN_PUBLIC_KEY is not configured; refusing to record unverified registry digests as required evidence. Set the repository variable to the trusted Konflux public key."
+          exit 1
+
       - name: Install static parser dependency
         run: |
           set -euo pipefail
@@ -596,6 +603,15 @@ jobs:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
+      - name: Checkout trusted base policy
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.base_ref }}
+          path: trusted-base
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Check results
         env:
           CHECK_SKIP: ${{ needs.check-skip.result }}
@@ -613,4 +629,12 @@ jobs:
           PROVENANCE_OPERATOR_IMAGE: ${{ needs.konflux-provenance.outputs.operator-image }}
           PROVENANCE_TESTS_IMAGE: ${{ needs.konflux-provenance.outputs.tests-image }}
           EVENT_NAME: ${{ github.event_name }}
-        run: ./scripts/summarize-pr-build.sh
+        run: |
+          set -euo pipefail
+          trusted_script=trusted-base/scripts/summarize-pr-build.sh
+          if [ -f "$trusted_script" ]; then
+            bash "$trusted_script"
+          else
+            echo "::warning::Trusted base branch predates scripts/summarize-pr-build.sh; running the candidate copy"
+            bash scripts/summarize-pr-build.sh
+          fi
