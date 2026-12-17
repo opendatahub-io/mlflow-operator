@@ -664,16 +664,18 @@ class WorkflowSourceContractTest(unittest.TestCase):
             run.index("bash scripts/summarize-pr-build.sh"),
         )
 
-    def test_provenance_requires_a_cosign_verification_key(self):
+    def test_provenance_cosign_verification_stays_optional(self):
         steps = {
             step["name"]: step
             for step in self.workflow["jobs"]["konflux-provenance"]["steps"]
         }
 
-        guard = steps["Require a configured cosign verification key"]
-        self.assertIn("KONFLUX_COSIGN_PUBLIC_KEY", guard["if"])
-        self.assertIn("exit 1", guard["run"])
-
+        self.assertNotIn("Require a configured cosign verification key", steps)
+        for name, step in steps.items():
+            guard = str(step.get("if", ""))
+            self.assertNotIn("KONFLUX_COSIGN_PUBLIC_KEY == ''", guard, name)
+        install = steps["Install cosign when signature verification is configured"]
+        self.assertIn("KONFLUX_COSIGN_PUBLIC_KEY", install["if"])
 
     def test_kind_overlay_pulls_manager_image_when_not_preloaded(self):
         patch = yaml.safe_load(

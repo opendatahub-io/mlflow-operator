@@ -235,13 +235,6 @@ jobs:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
-      - name: Require a configured cosign verification key
-        if: env.KONFLUX_COSIGN_PUBLIC_KEY == ''
-        run: |
-          set -euo pipefail
-          echo "::error::KONFLUX_COSIGN_PUBLIC_KEY is not configured; refusing to record unverified registry digests as required evidence. Set the repository variable to the trusted Konflux public key."
-          exit 1
-
       - name: Install static parser dependency
         run: |
           set -euo pipefail

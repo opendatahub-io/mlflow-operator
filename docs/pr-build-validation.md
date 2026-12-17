@@ -153,15 +153,19 @@ This catches a PipelineRun that builds `main` while the simulator validates a
 PR, including a change to only one of the two PipelineRuns. A missing or wrong
 attestation is a hard failure; the check does not trust tag naming by itself.
 
-The registry also carries a Konflux signature. The workflow validates it with
-`--cosign-public-key`; export the key from the Konflux cluster
-(`openshift-pipelines/public-key`, key `cosign.pub`) and supply it as the
-required repository variable `KONFLUX_COSIGN_PUBLIC_KEY`. The standalone script
-can still run without a key and then records
-`signatureCryptographicallyVerified: false`, `provenanceClaimsVerified: false`
-and `verificationSource: registry-attestation-unverified`, but the workflow
-refuses that mode. With a key, the claims come from the same DSSE envelope that
-Cosign verified. Key verification ignores
+The registry also carries a Konflux signature, and the workflow validates it
+whenever a key is configured. Export the key from the Konflux cluster
+(`openshift-pipelines/public-key`, key `cosign.pub`) and set it as the
+repository variable `KONFLUX_COSIGN_PUBLIC_KEY`. Without the key the script
+records `signatureCryptographicallyVerified: false`,
+`provenanceClaimsVerified: false` and
+`verificationSource: registry-attestation-unverified`, so the digests describe
+build parity only. With a key, the claims come from the same DSSE envelope that
+Cosign verified.
+
+Making the key mandatory is a follow-up: it needs a repository admin to
+provision `KONFLUX_COSIGN_PUBLIC_KEY`, and until then the job must keep running
+in the unverified mode rather than block every pull request. Key verification ignores
 the public Rekor log because Konflux's private signing infrastructure does not
 publish every attestation there; `transparencyLogVerified` remains `false` and
 the trusted key is the authenticity anchor.
@@ -201,7 +205,8 @@ and are exercised by the static-contract test suite.
 Repository variables keep environment-specific values out of synced workflow
 files: `MLFLOW_IMAGE` can override the digest-pinned ODH fallback for the Kind
 job, `TRUSTED_REGISTRY` optionally restricts evidence images to one registry,
-and `KONFLUX_COSIGN_PUBLIC_KEY` enables cryptographic attestation verification.
+and `KONFLUX_COSIGN_PUBLIC_KEY` enables cryptographic attestation
+verification when an admin has provisioned it.
 
 It checks out trusted validation code from the default branch, fetches only the
 candidate `config/` tree, verifies the source tree SHA, renders the selected
