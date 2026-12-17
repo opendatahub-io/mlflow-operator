@@ -191,6 +191,31 @@ The operator watches Secrets in its target namespace and filters events to the S
 
 When garbage collection is enabled, the CronJob runs under a separate `mlflow-gc-sa` ServiceAccount with its own suffixed `mlflow-gc{{ resourceSuffix }}` ClusterRole and ClusterRoleBinding. The retained `experiments/update` permission is only needed when artifact deletion still goes through the MLflow artifact proxy; metadata cleanup itself uses the backend store directly.
 
+### Workspaces
+
+An MLflow workspace maps 1:1 to a Kubernetes namespace name. `spec.workspaceLabelSelector` chooses which namespaces the Kubernetes workspace provider exposes. When the field is set, the operator copies it to `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` on the MLflow server, the optional artifact server, and the garbage-collection and trace-archival Jobs. When it is unset, the provider does not apply a label selector.
+
+OpenShift AI installations commonly select data science projects:
+
+```yaml
+spec:
+  workspaceLabelSelector:
+    matchLabels:
+      opendatahub.io/dashboard: "true"
+```
+
+Edit the field on the MLflow custom resource. On Red Hat OpenShift AI the resource is usually `mlflow` in `redhat-ods-applications`:
+
+```bash
+oc edit mlflow mlflow -n redhat-ods-applications
+oc get mlflow mlflow -n redhat-ods-applications \
+  -o jsonpath='{.spec.workspaceLabelSelector}{"\n"}'
+```
+
+`redhat-ods-applications` is not a workspace. The workspace provider excludes names matching `redhat-ods-*`, so that platform namespace stays hidden even if it carries the selector label. Use the project namespace instead.
+
+The provider docs describe the full exclusion list and the 404 returned for a namespace that is not a workspace: <https://github.com/kubeflow/mlflow-integration/blob/main/docs/workspace-provider.md>.
+
 ### Operator RBAC Privileges
 
 The operator requires two levels of RBAC permissions:
