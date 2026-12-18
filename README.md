@@ -214,7 +214,7 @@ oc get mlflow mlflow -n redhat-ods-applications \
 
 `redhat-ods-applications` is not a workspace. The workspace provider excludes names matching `redhat-ods-*`, so that platform namespace stays hidden even if it carries the selector label. Use the project namespace instead.
 
-The provider docs describe the full exclusion list and the 404 returned for a namespace that is not a workspace: <https://github.com/kubeflow/mlflow-integration/blob/main/docs/workspace-provider.md>.
+The built-in exclusion patterns are `DEFAULT_NAMESPACE_EXCLUDE_GLOBS`. A namespace that is not a workspace is reported by `KubernetesWorkspaceProvider.get_workspace` as `RESOURCE_DOES_NOT_EXIST` (HTTP 404). The message starts with `Workspace '<name>' not found in the Kubernetes cluster.` Both are in the workspace provider: <https://github.com/kubeflow/mlflow-integration/blob/main/mlflow_kubernetes_plugins/workspace_plugin/provider.py>.
 
 ### Operator RBAC Privileges
 
