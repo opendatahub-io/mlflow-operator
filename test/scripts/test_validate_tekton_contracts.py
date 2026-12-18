@@ -268,16 +268,71 @@ class TektonSourceContractTest(unittest.TestCase):
 
         self.assertEqual(set(targets), {"operator", "tests"})
 
-    def test_cel_trigger_rejects_conflicting_literals(self):
+    def test_cel_trigger_accepts_a_multi_event_disjunction(self):
         for path in self._pipeline_paths():
             with self.subTest(path=path.name):
                 self._replace_cel_expression(
                     path,
-                    'event == "pull_request" || event == "push" && '
-                    'target_branch == "main" && '
+                    '(event == "pull_request" || event == "issue_comment")',
+                )
+
+        targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator", "tests"})
+
+    def test_cel_trigger_rejects_a_mixed_field_disjunction(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                self._replace_cel_expression(
+                    path,
+                    'event == "pull_request" || target_branch == "main" && '
                     f'target_url == "{UPSTREAM_REPOSITORY}"',
                 )
                 self._assert_rejected()
+
+    def test_cel_trigger_rejects_a_non_pull_request_event(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                self._replace_cel_expression(path, 'event == "push"')
+                self._assert_rejected()
+
+    def test_cel_trigger_rejects_a_foreign_target_url(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                self._replace_cel_expression(
+                    path,
+                    'event == "pull_request" && '
+                    'target_branch == "main" && '
+                    'target_url == "https://github.com/other/repo"',
+                )
+                self._assert_rejected()
+
+    def test_branch_coverage_treats_an_unconstrained_branch_as_any_branch(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                self._replace_cel_expression(
+                    path,
+                    '(event == "pull_request" || event == "issue_comment")',
+                )
+
+        covered, reason = MODULE.branch_coverage("release-1")
+
+        self.assertTrue(covered)
+        self.assertIn("release-1", reason)
+
+    def test_branch_coverage_reports_an_unreadable_trigger_instead_of_exiting(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                self._replace_cel_expression(
+                    path,
+                    'event == "pull_request" && target_branch == "main" && '
+                    'event == "issue_comment" || tag == "v1"',
+                )
+
+        covered, reason = MODULE.branch_coverage("main")
+
+        self.assertFalse(covered)
+        self.assertIn("unreadable pull_request CEL trigger", reason)
 
     def test_cel_trigger_accepts_the_supported_conjunction_in_any_order(self):
         for path in self._pipeline_paths():
@@ -289,6 +344,29 @@ class TektonSourceContractTest(unittest.TestCase):
             )
 
         targets = MODULE.resolve_targets()
+
+        self.assertEqual(set(targets), {"operator", "tests"})
+
+    def test_output_image_outside_the_trusted_registry_is_rejected(self):
+        for path in self._pipeline_paths():
+            with self.subTest(path=path.name):
+                original = path.read_text()
+                self._replace_param(
+                    path, "output-image", "ghcr.io/example/mlflow-operator:odh-pr"
+                )
+                try:
+                    with mock.patch.dict(
+                        os.environ, {"TRUSTED_REGISTRY": "quay.io/opendatahub"}
+                    ), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        MODULE.resolve_targets()
+                finally:
+                    path.write_text(original)
+
+    def test_output_image_inside_the_trusted_registry_is_accepted(self):
+        with mock.patch.dict(
+            os.environ, {"TRUSTED_REGISTRY": "quay.io/opendatahub"}
+        ):
+            targets = MODULE.resolve_targets()
 
         self.assertEqual(set(targets), {"operator", "tests"})
 
@@ -552,6 +630,47 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertLess(run.index(trusted), run.index(candidate))
         self.assertIn("--root trusted-base", run)
         self.assertIn("The candidate removes Konflux PR build coverage", run)
+
+    def test_docs_only_skip_uses_the_trusted_scope_classifier(self):
+        steps = {
+            step["name"]: step
+            for step in self.workflow["jobs"]["check-skip"]["steps"]
+        }
+        run = steps["Evaluate skip condition"]["run"]
+
+        self.assertIn(
+            "trusted_scope=trusted-base/scripts/pr_build_scope.py", run
+        )
+        trusted = 'python3 "$trusted_scope" --base-ref'
+        candidate = "python3 scripts/pr_build_scope.py --base-ref"
+        self.assertIn(trusted, run)
+        self.assertIn(candidate, run)
+        self.assertLess(run.index(trusted), run.index(candidate))
+        self.assertIn("predates scripts/pr_build_scope.py", run)
+
+    def test_summary_surfaces_signature_verification(self):
+        provenance = self.workflow["jobs"]["konflux-provenance"]
+        self.assertIn(
+            "operator-signature-verified",
+            provenance["outputs"],
+        )
+        self.assertIn("tests-signature-verified", provenance["outputs"])
+
+        summary = self.workflow["jobs"]["summary"]
+        run_env = summary["steps"][-1]["env"]
+        self.assertIn("PROVENANCE_OPERATOR_SIGNATURE", run_env)
+        self.assertIn("PROVENANCE_TESTS_SIGNATURE", run_env)
+
+        script = (REPO_ROOT / "scripts/summarize-pr-build.sh").read_text()
+        self.assertIn("describe_signature()", script)
+        self.assertIn("unverified registry payload", script)
+        self.assertIn("| Provenance Signatures |", script)
+
+    def test_provenance_lookup_stays_inside_the_trusted_registry(self):
+        self.assertEqual(
+            self.workflow["env"]["TRUSTED_REGISTRY"],
+            "${{ vars.TRUSTED_REGISTRY || 'quay.io/opendatahub' }}",
+        )
 
     def test_openshift_evidence_stays_manual_and_environment_protected(self):
         workflow = yaml.safe_load(

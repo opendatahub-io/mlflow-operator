@@ -38,6 +38,9 @@ env:
   # Each repository can override the approved digest. validate-build.sh rejects
   # a mutable value before deploying the Kind workload.
   MLFLOW_IMAGE: ${{ vars.MLFLOW_IMAGE || 'quay.io/opendatahub/mlflow@sha256:5a7e2a217634b5d73d6e707e79133fbcadb0277a9753c846ed58fa97220efc4c' }}
+  # Konflux resolves output-image from the PR branch, so the provenance job only
+  # consults repositories under this registry.
+  TRUSTED_REGISTRY: ${{ vars.TRUSTED_REGISTRY || 'quay.io/opendatahub' }}
 
 jobs:
   check-skip:
@@ -110,7 +113,13 @@ jobs:
                 printf '%s\n' "$coverage" >&2
                 exit 1
               fi
-              decision="$(python3 scripts/pr_build_scope.py --base-ref "$BASE_REF")"
+              trusted_scope=trusted-base/scripts/pr_build_scope.py
+              if [ -f "$trusted_scope" ]; then
+                decision="$(python3 "$trusted_scope" --base-ref "$BASE_REF")"
+              else
+                echo "::warning::Trusted base branch predates scripts/pr_build_scope.py; running the candidate copy"
+                decision="$(python3 scripts/pr_build_scope.py --base-ref "$BASE_REF")"
+              fi
               printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
               printf '%s\n' "$decision"
             fi
@@ -226,8 +235,10 @@ jobs:
     outputs:
       operator-image: ${{ steps.verify.outputs.operator-image }}
       operator-digest: ${{ steps.verify.outputs.operator-digest }}
+      operator-signature-verified: ${{ steps.verify.outputs.operator-signature-verified }}
       tests-image: ${{ steps.verify.outputs.tests-image }}
       tests-digest: ${{ steps.verify.outputs.tests-digest }}
+      tests-signature-verified: ${{ steps.verify.outputs.tests-signature-verified }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -299,8 +310,10 @@ jobs:
           {
             echo "operator-image=$(jq -r '.roles.operator.image // empty' "$RUNNER_TEMP/konflux-provenance.json")"
             echo "operator-digest=$(jq -r '.roles.operator.digest // empty' "$RUNNER_TEMP/konflux-provenance.json")"
+            echo "operator-signature-verified=$(jq -r '.roles.operator.signatureCryptographicallyVerified // empty' "$RUNNER_TEMP/konflux-provenance.json")"
             echo "tests-image=$(jq -r '.roles.tests.image // empty' "$RUNNER_TEMP/konflux-provenance.json")"
             echo "tests-digest=$(jq -r '.roles.tests.digest // empty' "$RUNNER_TEMP/konflux-provenance.json")"
+            echo "tests-signature-verified=$(jq -r '.roles.tests.signatureCryptographicallyVerified // empty' "$RUNNER_TEMP/konflux-provenance.json")"
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload provenance evidence
@@ -620,7 +633,9 @@ jobs:
           OPERATOR_KIND: ${{ needs.operator-integration-kind.result }}
           PROVENANCE: ${{ needs.konflux-provenance.result }}
           PROVENANCE_OPERATOR_IMAGE: ${{ needs.konflux-provenance.outputs.operator-image }}
+          PROVENANCE_OPERATOR_SIGNATURE: ${{ needs.konflux-provenance.outputs.operator-signature-verified }}
           PROVENANCE_TESTS_IMAGE: ${{ needs.konflux-provenance.outputs.tests-image }}
+          PROVENANCE_TESTS_SIGNATURE: ${{ needs.konflux-provenance.outputs.tests-signature-verified }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail

@@ -38,7 +38,7 @@ such as `linux/x86_64` + `linux-m2xlarge/arm64` is built locally for `amd64`.
 
 | Job | What it proves |
 |---|---|
-| `Check Skip Condition` | Reads PipelineRun branch coverage from a trusted base-branch checkout. Branches the base policy already excludes may skip; on a covered branch, a candidate that removes required coverage fails. Otherwise skips only when every changed path is known documentation. |
+| `Check Skip Condition` | Reads PipelineRun branch coverage and runs the documentation-only classifier from a trusted base-branch checkout. Branches the base policy already excludes may skip; on a covered branch, a candidate that removes required coverage fails. Otherwise skips only when the trusted classifier finds every changed path is known documentation. A PipelineRun whose trigger cannot be parsed is reported as not covered instead of aborting the decision. |
 | `Resolve Konflux Targets` | Parses every PR PipelineRun, maps the available operator/tests roles, and exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
 | `Static Build Contracts` | Tekton inputs, COPY sources, image content/entrypoint contracts, Go module alignment, supported-version alignment, ServiceMonitor scheme, generator delegation and Kind prerequisites. |
 | `Hermetic Build Preflight` | Populates one isolated module cache, then builds root `cmd/main.go` and the `api` module with `GOPROXY=off`. |
@@ -66,9 +66,16 @@ The helper checks:
   and target-branch annotations must retain the same Tekton substitutions, and
   its target branch must match the workflow's `main`, `rhoai-*` or `release-*`
   branch filter.
-- The CEL trigger must be exactly the supported `event`, `target_branch` and
-  `target_url` equality conjunction; extra clauses or OR expressions fail.
-  Branch coverage compares the base ref with the literal CEL value.
+- The CEL trigger must allow `event == "pull_request"`, so a disjunction such
+  as `(event == "pull_request" || event == "issue_comment")` is accepted. A
+  disjunction that mixes fields (`event == ... || target_branch == ...`) is
+  rejected because it widens the trigger to every pull request on every branch.
+  Clauses this helper does not model (`konflux_cluster`, GitHub file filters)
+  only narrow a conjunction and are tolerated. A missing `target_branch` covers
+  any branch and a missing `target_url` defaults to the PipelineRun repository
+  annotation, which is how the RHDS PipelineRuns declare their trigger. Branch
+  coverage evaluates those constraints against the base ref instead of
+  comparing a single literal.
 - A pull request whose base branch is not built by the base branch's discovered
   PR PipelineRuns skips validation instead of waiting for images that Konflux
   will never publish. That skip decision comes from the trusted base branch,
@@ -138,9 +145,9 @@ gap:
    attestation and resolved digest remain the trust roots.
 2. Requires a trusted public key and runs Cosign against the DSSE payload
    returned from Cosign's verified output after first waiting for the `.att`
-   manifest to publish. When the repository variable is not configured the job
-   fails before resolving any digest, so unauthenticated registry claims can
-   never be recorded as required evidence.
+   manifest to publish. Every consulted `output-image` repository must sit
+   under `TRUSTED_REGISTRY` (default `quay.io/opendatahub`), so a candidate
+   cannot redirect the attestation lookup at a registry it controls.
 3. Requires the resolved image digest to be an attestation subject and checks
    the attested commit SHA, source repository, PR number, target branch,
    `git-url`, `revision`, `output-image`, Dockerfile, context, hermetic mode,
@@ -160,7 +167,8 @@ repository variable `KONFLUX_COSIGN_PUBLIC_KEY`. Without the key the script
 records `signatureCryptographicallyVerified: false`,
 `provenanceClaimsVerified: false` and
 `verificationSource: registry-attestation-unverified`, so the digests describe
-build parity only. With a key, the claims come from the same DSSE envelope that
+build parity only; the summary table reports that state per role instead of
+printing an unqualified success. With a key, the claims come from the same DSSE envelope that
 Cosign verified.
 
 Making the key mandatory is a follow-up: it needs a repository admin to
@@ -412,7 +420,8 @@ with `git diff` afterward; no injection remains.
 | Docker ignore inputs | Removed `!go.sum` | `❌ .dockerignore excludes required inputs for .tekton/mlflow-operator-pull-request.yaml: go.sum (excluded by '*')` |
 | Docker ignore nested input | Appended `api/go.sum` to `.dockerignore` | `❌ .dockerignore excludes required inputs for .tekton/mlflow-operator-pull-request.yaml: api/go.sum (excluded by 'api/go.sum')` |
 | Dockerfile-specific ignore | Added `Dockerfile.dockerignore` containing `go.sum` | `❌ Dockerfile.dockerignore excludes required inputs for .tekton/mlflow-operator-pull-request.yaml: go.sum (excluded by 'go.sum')` |
-| PipelineRun PR trigger | Changed the operator CEL target branch to `release` | `❌ .tekton/mlflow-operator-pull-request.yaml: pull_request CEL trigger does not match the simulator's base branch and repository; expected ... target_branch == "main" ...` |
+| PipelineRun PR trigger | Changed the operator CEL target branch to `release` | `❌ .tekton/mlflow-operator-pull-request.yaml: target branch one of 'release' is not accepted by .github/workflows/pr-build-validation.yml branch filters ['main', 'rhoai-*', 'release-*']` |
+| PipelineRun PR trigger shape | Wrote `event == "pull_request" || target_branch == "main"` | `❌ ...: pull_request CEL disjunction mixes ['event', 'target_branch'] ...` |
 | PipelineRun source URL | Changed either PipelineRun's `git-url` to a fixed repository | `❌ ...: spec.params git-url must be '{{source_url}}' ...` |
 | PipelineRun revision | Changed either PipelineRun's `revision` from `{{revision}}` to `main` | `❌ ...: spec.params revision must be '{{revision}}' ...` |
 | Unsupported build args | Added a non-empty Tekton `build-args` value | `❌ .tekton/mlflow-operator-pull-request.yaml: build-args is not simulated; refusing to build an image that differs from the Konflux target` |

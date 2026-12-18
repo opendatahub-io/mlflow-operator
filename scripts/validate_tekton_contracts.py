@@ -138,58 +138,219 @@ def annotation_repository_url(relative: str, annotations: dict[str, Any]) -> str
     return canonical_github_repository_url(value[: -len(suffix)])
 
 
+FIELD_COMPARISON = re.compile(
+    r'^(event|target_branch|target_url)\s*(==|!=)\s*"([^"]*)"$'
+)
+
+
+class FieldConstraint:
+    """Values a CEL field may take for the trigger to fire."""
+
+    def __init__(
+        self,
+        allowed: set[str] | None = None,
+        forbidden: frozenset[str] = frozenset(),
+    ) -> None:
+        self.allowed = allowed
+        self.forbidden = forbidden
+
+    def intersect(self, other: "FieldConstraint") -> "FieldConstraint":
+        if self.allowed is None:
+            allowed = other.allowed
+        elif other.allowed is None:
+            allowed = self.allowed
+        else:
+            allowed = self.allowed & other.allowed
+        return FieldConstraint(allowed, self.forbidden | other.forbidden)
+
+    def union(self, other: "FieldConstraint") -> "FieldConstraint":
+        if self.allowed is None or other.allowed is None:
+            allowed = None
+        else:
+            allowed = self.allowed | other.allowed
+        return FieldConstraint(allowed, self.forbidden & other.forbidden)
+
+    def allows(self, value: str) -> bool:
+        if value in self.forbidden:
+            return False
+        return self.allowed is None or value in self.allowed
+
+    def describe(self) -> str:
+        parts: list[str] = []
+        if self.allowed is not None:
+            parts.append("one of " + ", ".join(repr(item) for item in sorted(self.allowed)))
+        if self.forbidden:
+            parts.append("not " + ", ".join(repr(item) for item in sorted(self.forbidden)))
+        return " and ".join(parts) if parts else "any value"
+
+
+def split_cel(text: str, operator: str) -> list[str]:
+    """Split on a top-level boolean operator, ignoring parens and strings."""
+
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    index = 0
+    start = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0 and text.startswith(operator, index):
+            parts.append(text[start:index])
+            index += len(operator)
+            start = index
+            continue
+        index += 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def strip_cel_parens(text: str) -> str:
+    text = text.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        quote = ""
+        balanced = True
+        for index, char in enumerate(text):
+            if quote:
+                if char == quote:
+                    quote = ""
+                continue
+            if char in {'"', "'"}:
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0 and index != len(text) - 1:
+                    balanced = False
+                    break
+        if not balanced:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def pull_request_trigger(
+    relative: str, document: dict[str, Any]
+) -> dict[str, FieldConstraint]:
+    """Return the field constraints the pull_request trigger requires.
+
+    Konflux adds clauses such as ``konflux_cluster == "..."`` or GitHub file
+    filters. Those can only narrow a conjunction, so a clause this helper does
+    not model is tolerated. A disjunction is different: it widens the trigger,
+    so every disjunct must compare the same field and a mixed-field OR is
+    rejected.
+    """
+
+    annotations = (document.get("metadata") or {}).get("annotations") or {}
+    expression = annotations.get("pipelinesascode.tekton.dev/on-cel-expression")
+    if not isinstance(expression, str):
+        fail(f"{relative}: pull_request CEL trigger is missing")
+    normalized = " ".join(expression.split())
+    constraints: dict[str, FieldConstraint] = {}
+    for conjunct in split_cel(normalized, "&&"):
+        disjuncts = split_cel(strip_cel_parens(conjunct), "||")
+        if len(disjuncts) > 1:
+            parsed = [
+                FIELD_COMPARISON.match(strip_cel_parens(item)) for item in disjuncts
+            ]
+            if any(match is None for match in parsed):
+                fail(
+                    f"{relative}: pull_request CEL disjunction must only compare one "
+                    f"of event/target_branch/target_url, got {conjunct!r}"
+                )
+            matches = [match for match in parsed if match is not None]
+            fields = {match.group(1) for match in matches}
+            operators = {match.group(2) for match in matches}
+            if len(fields) != 1 or operators != {"=="}:
+                fail(
+                    f"{relative}: pull_request CEL disjunction mixes "
+                    f"{sorted(fields)} or uses !=; refusing to guess which builds "
+                    "the trigger covers"
+                )
+            field = fields.pop()
+            values = {match.group(3) for match in matches}
+            conjunction = FieldConstraint(allowed=values)
+        else:
+            match = FIELD_COMPARISON.match(strip_cel_parens(conjunct))
+            if match is None:
+                continue
+            field, operator, value = match.groups()
+            conjunction = FieldConstraint(
+                allowed={value} if operator == "==" else None,
+                forbidden=frozenset() if operator == "==" else frozenset({value}),
+            )
+        current = constraints.get(field)
+        constraints[field] = (
+            conjunction if current is None else current.intersect(conjunction)
+        )
+    return constraints
+
+
+def trigger_covers(
+    constraints: dict[str, FieldConstraint],
+    *,
+    event: str,
+    branch: str,
+    repository_url: str,
+) -> tuple[bool, str]:
+    checks = (
+        ("event", event),
+        ("target_branch", branch),
+        ("target_url", repository_url),
+    )
+    for name, value in checks:
+        constraint = constraints.get(name)
+        if constraint is not None and not constraint.allows(value):
+            return False, (
+                f"CEL {name} allows {constraint.describe()}, not {value!r}"
+            )
+    return True, ""
+
+
 def assert_pull_request_trigger(
     relative: str,
     document: dict[str, Any],
     branch_patterns: list[str],
     repository_url: str,
 ) -> None:
-    trigger = pull_request_trigger(relative, document)
-    branch = trigger["target_branch"]
-    expected_url = canonical_github_repository_url(repository_url)
-    actual_url = canonical_github_repository_url(trigger["target_url"])
-    if actual_url != expected_url:
+    constraints = pull_request_trigger(relative, document)
+    event = constraints.get("event")
+    if event is None or not event.allows("pull_request"):
+        detail = "any event" if event is None else event.describe()
         fail(
-            f"{relative}: pull_request CEL target_url is {actual_url!r}; "
+            f"{relative}: pull_request CEL trigger must allow event == "
+            f"'pull_request', got {detail}"
+        )
+    expected_url = canonical_github_repository_url(repository_url)
+    url = constraints.get("target_url")
+    if url is not None and not url.allows(expected_url):
+        fail(
+            f"{relative}: pull_request CEL target_url allows {url.describe()}; "
             f"expected the PipelineRun repository {expected_url!r}"
         )
-    if branch_patterns and not any(
-        fnmatch.fnmatchcase(branch, pattern) for pattern in branch_patterns
-    ):
-        fail(
-            f"{relative}: target branch {branch!r} is not accepted by "
-            f"{WORKFLOW_PATH} branch filters {branch_patterns!r}"
-        )
-
-
-def pull_request_trigger(relative: str, document: dict[str, Any]) -> dict[str, str]:
-    annotations = (document.get("metadata") or {}).get("annotations") or {}
-    expression = annotations.get("pipelinesascode.tekton.dev/on-cel-expression")
-    if not isinstance(expression, str):
-        fail(f"{relative}: pull_request CEL trigger is missing")
-    normalized = " ".join(expression.split())
-    fields: dict[str, str] = {}
-    for name in ("event", "target_branch", "target_url"):
-        matches = re.findall(rf'\b{name}\s*==\s*"([^"]*)"', normalized)
-        if not matches:
+    branch = constraints.get("target_branch")
+    if branch is not None and branch.allowed is not None and branch_patterns:
+        if not any(
+            fnmatch.fnmatchcase(value, pattern)
+            for value in branch.allowed
+            for pattern in branch_patterns
+        ):
             fail(
-                f"{relative}: pull_request CEL trigger must require {name} == "
-                f"a literal value"
+                f"{relative}: target branch {branch.describe()} is not accepted by "
+                f"{WORKFLOW_PATH} branch filters {branch_patterns!r}"
             )
-        values = set(matches)
-        if len(values) > 1:
-            fail(
-                f"{relative}: pull_request CEL trigger compares {name} to "
-                f"multiple values: {sorted(values)!r}"
-            )
-        fields[name] = values.pop()
-    if fields["event"] != "pull_request":
-        fail(f"{relative}: pull_request CEL trigger must require event == 'pull_request'")
-    return fields
-
-
-def pull_request_target_branch(relative: str, document: dict[str, Any]) -> str:
-    return pull_request_trigger(relative, document)["target_branch"]
 
 
 def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]:
@@ -203,17 +364,28 @@ def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]
         relative = str(path.relative_to(root))
         try:
             document = yaml.safe_load((root / relative).read_text(encoding="utf-8"))
-        except yaml.YAMLError as exc:
+            if not isinstance(document, dict):
+                raise ValueError(f"{relative} did not parse to a YAML mapping")
+            if document.get("kind") != "PipelineRun":
+                continue
+            constraints = pull_request_trigger(relative, document)
+            annotations = (document.get("metadata") or {}).get("annotations") or {}
+            repository_url = annotation_repository_url(relative, annotations)
+        except (yaml.YAMLError, ValueError) as exc:
             fail(f"cannot parse {relative}: {exc}")
-        if not isinstance(document, dict):
-            fail(f"{relative} did not parse to a YAML mapping")
-        if document.get("kind") != "PipelineRun":
+        except SystemExit:
+            not_covered.append(f"{relative} (unreadable pull_request CEL trigger)")
             continue
-        branch = pull_request_target_branch(relative, document)
-        if base_ref == branch:
+        covered, reason = trigger_covers(
+            constraints,
+            event="pull_request",
+            branch=base_ref,
+            repository_url=repository_url,
+        )
+        if covered:
             matches.append(relative)
         else:
-            not_covered.append(f"{relative} (targets {branch!r})")
+            not_covered.append(f"{relative} ({reason})")
     if not matches:
         return False, (
             f"base branch {base_ref!r} is not built by any Konflux PR "
@@ -222,6 +394,28 @@ def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]
     return True, (
         f"Konflux PR PipelineRuns build base branch {base_ref!r}: "
         f"{', '.join(matches)}"
+    )
+
+
+def assert_trusted_registry(relative: str, image_repository: str) -> None:
+    """Keep the provenance lookup inside the registry the repository trusts.
+
+    ``output-image`` is read from the PR branch, so without this guard a
+    candidate could point the build and the attestation lookup at a registry it
+    controls.
+    """
+
+    trusted = os.environ.get("TRUSTED_REGISTRY", "").strip().rstrip("/")
+    if not trusted:
+        return
+    if not re.fullmatch(r"[^\s@]+", trusted):
+        fail(f"invalid TRUSTED_REGISTRY value {trusted!r}")
+    if image_repository == trusted or image_repository.startswith(trusted + "/"):
+        return
+    fail(
+        f"{relative}: output-image repository {image_repository!r} is outside "
+        f"TRUSTED_REGISTRY {trusted!r}; refusing to build or verify an image "
+        "the pull request can redirect"
     )
 
 
@@ -408,6 +602,8 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
             image_repository = image_without_digest[:last_colon]
         else:
             image_repository = image_without_digest
+
+        assert_trusted_registry(relative, image_repository)
 
         targets[role] = {
             "role": role,

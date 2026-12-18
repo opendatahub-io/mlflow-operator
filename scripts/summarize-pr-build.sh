@@ -14,6 +14,15 @@ require_result() {
   fi
 }
 
+describe_signature() {
+  case "${1:-}" in
+    true) echo "cosign-verified" ;;
+    false) echo "unverified registry payload" ;;
+    "") echo "not available" ;;
+    *) echo "$1" ;;
+  esac
+}
+
 echo "## Konflux Build Simulation Results"
 echo ""
 
@@ -66,6 +75,7 @@ echo "| Operator Integration (Kind) | ${OPERATOR_KIND:-} |"
 echo "| Konflux Image Provenance | ${PROVENANCE:-} |"
 echo "| Provenance Operator Image | ${PROVENANCE_OPERATOR_IMAGE:-not available} |"
 echo "| Provenance Tests Image | ${PROVENANCE_TESTS_IMAGE:-not available} |"
+echo "| Provenance Signatures | operator: $(describe_signature "${PROVENANCE_OPERATOR_SIGNATURE:-}"); tests: $(describe_signature "${PROVENANCE_TESTS_SIGNATURE:-}") |"
 echo ""
 
 require_result "Konflux target resolution" "$RESOLVE" "success"
