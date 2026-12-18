@@ -216,7 +216,7 @@ oc get mlflow mlflow -n redhat-ods-applications \
 
 `redhat-ods-applications` is not a workspace. It is the RHOAI platform namespace, and the workspace provider excludes names matching `redhat-ods-*` even when the labels match the selector. Use the data science project namespace instead.
 
-`opendatahub.io/global-mlflow-workspace` is a different label. Its value is the MLflow custom resource name and, when namespace RBAC is enabled, it drives view and edit RoleBindings. It does not choose which namespaces are workspaces. [RHAI-151859](https://redhat.atlassian.net/browse/RHAI-151859) makes that label the source for global prompt namespaces in OpenShift AI 3.8. That namespace must still pass `workspaceLabelSelector` and the name exclusions.
+`opendatahub.io/global-mlflow-workspace` is a different label. Its value is the MLflow custom resource name and, when namespace RBAC is enabled, it drives view and edit RoleBindings for the shared prompt namespace. It does not choose which namespaces are workspaces. A namespace with that label must still pass `workspaceLabelSelector` and the name exclusions.
 
 The built-in exclusion patterns are `DEFAULT_NAMESPACE_EXCLUDE_GLOBS`. A namespace that is not a workspace is reported by `KubernetesWorkspaceProvider.get_workspace` as `RESOURCE_DOES_NOT_EXIST` (HTTP 404). The message starts with `Workspace '<name>' not found in the Kubernetes cluster.` Both are in the workspace provider: <https://github.com/kubeflow/mlflow-integration/blob/main/mlflow_kubernetes_plugins/workspace_plugin/provider.py>.
 
