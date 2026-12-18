@@ -31,7 +31,11 @@ class TektonSourceContractTest(unittest.TestCase):
     def setUp(self):
         repository = mock.patch.dict(
             os.environ,
-            {"GITHUB_REPOSITORY": "opendatahub-io/mlflow-operator"},
+            {
+                "GITHUB_REPOSITORY": "opendatahub-io/mlflow-operator",
+                # The workflow exports TRUSTED_REGISTRY; tests that care set it.
+                "TRUSTED_REGISTRY": "",
+            },
         )
         repository.start()
         self.addCleanup(repository.stop)
