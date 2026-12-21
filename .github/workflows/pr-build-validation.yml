@@ -45,6 +45,7 @@ env:
 jobs:
   check-skip:
     name: Check Skip Condition
+    if: github.repository == 'opendatahub-io/mlflow-operator'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -163,9 +164,19 @@ jobs:
 
       - name: Resolve Tekton inputs
         id: targets
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          targets="$(python3 scripts/validate_tekton_contracts.py targets)"
+          args=()
+          if [ -n "$BASE_REF" ]; then
+            args+=(--base-ref "$BASE_REF")
+          fi
+          targets="$(python3 scripts/validate_tekton_contracts.py targets "${args[@]}")"
+          if ! jq -e 'has("operator") and has("tests")' <<< "$targets" >/dev/null; then
+            echo "::error::ODH validation requires both operator and tests PipelineRuns."
+            exit 1
+          fi
           printf '%s\n' "$targets"
           for role in operator tests; do
             available="$(jq -r --arg role "$role" 'has($role)' <<< "$targets")"
@@ -310,10 +321,10 @@ jobs:
           {
             echo "operator-image=$(jq -r '.roles.operator.image // empty' "$RUNNER_TEMP/konflux-provenance.json")"
             echo "operator-digest=$(jq -r '.roles.operator.digest // empty' "$RUNNER_TEMP/konflux-provenance.json")"
-            echo "operator-signature-verified=$(jq -r '.roles.operator.signatureCryptographicallyVerified // empty' "$RUNNER_TEMP/konflux-provenance.json")"
+            echo "operator-signature-verified=$(jq -r '.roles.operator.signatureCryptographicallyVerified | select(. != null)' "$RUNNER_TEMP/konflux-provenance.json")"
             echo "tests-image=$(jq -r '.roles.tests.image // empty' "$RUNNER_TEMP/konflux-provenance.json")"
             echo "tests-digest=$(jq -r '.roles.tests.digest // empty' "$RUNNER_TEMP/konflux-provenance.json")"
-            echo "tests-signature-verified=$(jq -r '.roles.tests.signatureCryptographicallyVerified // empty' "$RUNNER_TEMP/konflux-provenance.json")"
+            echo "tests-signature-verified=$(jq -r '.roles.tests.signatureCryptographicallyVerified | select(. != null)' "$RUNNER_TEMP/konflux-provenance.json")"
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload provenance evidence
@@ -601,7 +612,7 @@ jobs:
       - mlflow-tests-image
       - operator-integration-kind
       - konflux-provenance
-    if: always()
+    if: always() && github.repository == 'opendatahub-io/mlflow-operator'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

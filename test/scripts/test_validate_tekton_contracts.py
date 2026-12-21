@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -164,9 +165,22 @@ class TektonSourceContractTest(unittest.TestCase):
             MODULE.resolve_targets()
 
     def test_current_pipeline_runs_resolve(self):
-        targets = MODULE.resolve_targets()
+        targets = MODULE.resolve_targets(base_ref="main")
 
         self.assertEqual(set(targets), {"operator", "tests"})
+
+    def test_target_environment_prefers_amd64_when_arm64_is_listed_first(self):
+        path = self._pipeline_paths()[0]
+        document = yaml.safe_load(path.read_text())
+        document["spec"]["params"].append(
+            {"name": "build-platforms", "value": ["linux-m2xlarge/arm64", "linux/x86_64"]}
+        )
+        path.write_text(yaml.safe_dump(document, sort_keys=False))
+        with redirect_stdout(io.StringIO()) as output:
+            MODULE.emit_target_env("operator")
+
+        self.assertIn("SIM_TARGET_DOCKER_PLATFORM=linux/amd64", output.getvalue())
+        self.assertEqual(MODULE.docker_platform(["linux-m2xlarge/arm64"]), "linux/arm64")
 
     def test_non_templated_source_url_is_rejected_in_each_pipeline_run(self):
         for path in self._pipeline_paths():
@@ -226,6 +240,13 @@ class TektonSourceContractTest(unittest.TestCase):
 
         self.assertTrue(covered)
         self.assertIn("mlflow-tests-pull-request.yaml", reason)
+
+        # A positive skip-policy decision is not enough to run the ODH gate:
+        # both of its required image builds must cover the PR base branch.
+        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+            MODULE.resolve_targets(base_ref="main")
+        self.assertIn(operator.name, error.getvalue())
+        self.assertIn("no Konflux PR build for base branch 'main'", error.getvalue())
 
     def test_branch_coverage_supports_operator_only_checkout(self):
         self._pipeline_paths()[1].unlink()
@@ -350,6 +371,18 @@ class TektonSourceContractTest(unittest.TestCase):
         targets = MODULE.resolve_targets()
 
         self.assertEqual(set(targets), {"operator", "tests"})
+
+    def test_cel_trigger_preserves_nested_conjuncts(self):
+        for path in self._pipeline_paths():
+            self._replace_cel_expression(
+                path,
+                '((event == "pull_request" || event == "issue_comment") && '
+                f'(target_branch == "main" && target_url == "{UPSTREAM_REPOSITORY}"))',
+            )
+
+        self.assertTrue(MODULE.branch_coverage("main")[0])
+        self.assertFalse(MODULE.branch_coverage("release-1")[0])
+        self.assertEqual(set(MODULE.resolve_targets(base_ref="main")), {"operator", "tests"})
 
     def test_output_image_outside_the_trusted_registry_is_rejected(self):
         for path in self._pipeline_paths():
@@ -571,6 +604,20 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.workflow_text = self.workflow_path.read_text()
         self.workflow = yaml.safe_load(self.workflow_text)
 
+    def test_pr_validation_entrypoints_only_run_in_odh(self):
+        guard = "github.repository == 'opendatahub-io/mlflow-operator'"
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["check-skip"]["if"], guard)
+        self.assertEqual(jobs["summary"]["if"], "always() && " + guard)
+
+    def test_target_resolution_requires_both_odh_roles_before_provenance(self):
+        job = self.workflow["jobs"]["resolve-targets"]
+        step = next(step for step in job["steps"] if step.get("id") == "targets")
+        self.assertEqual(step["env"]["BASE_REF"], "${{ github.base_ref }}")
+        self.assertIn('args+=(--base-ref "$BASE_REF")', step["run"])
+        self.assertIn('has("operator") and has("tests")', step["run"])
+        self.assertIn("resolve-targets", self.workflow["jobs"]["konflux-provenance"]["needs"])
+
     def test_metadata_events_and_skip_inputs_are_not_configured(self):
         triggers = self.workflow.get("on") or self.workflow.get(True)
 
@@ -670,6 +717,28 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertIn("unverified registry payload", script)
         self.assertIn("| Provenance Signatures |", script)
 
+    def test_signature_outputs_distinguish_unverified_from_missing(self):
+        job = self.workflow["jobs"]["konflux-provenance"]
+        run = next(step["run"] for step in job["steps"] if step.get("id") == "verify")
+        for role in ("operator", "tests"):
+            line = next(line for line in run.splitlines() if f"{role}-signature-verified=" in line)
+            match = re.search(r"jq -r '([^']+)'", line)
+            self.assertIsNotNone(match)
+            for payload, expected in [
+                ('{"signatureCryptographicallyVerified":false}', "false"),
+                ('{"signatureCryptographicallyVerified":true}', "true"),
+                ("{}", ""),
+            ]:
+                with self.subTest(role=role, expected=expected):
+                    result = subprocess.run(
+                        ["jq", "-r", match.group(1)],
+                        input=f'{{"roles":{{"{role}":{payload}}}}}',
+                        text=True,
+                        capture_output=True,
+                        check=True,
+                    )
+                    self.assertEqual(result.stdout.strip(), expected)
+
     def test_provenance_lookup_stays_inside_the_trusted_registry(self):
         self.assertEqual(
             self.workflow["env"]["TRUSTED_REGISTRY"],
@@ -684,7 +753,9 @@ class WorkflowSourceContractTest(unittest.TestCase):
 
         self.assertEqual(set(triggers), {"workflow_dispatch"})
         evidence_job = workflow["jobs"]["evidence"]
-        self.assertNotIn("if", evidence_job)
+        self.assertEqual(
+            evidence_job["if"], "github.repository == 'opendatahub-io/mlflow-operator'"
+        )
         self.assertEqual(evidence_job["environment"], "openshift-validation")
         self.assertEqual(evidence_job["permissions"], {"contents": "read"})
         steps = {step["name"]: step for step in evidence_job["steps"]}

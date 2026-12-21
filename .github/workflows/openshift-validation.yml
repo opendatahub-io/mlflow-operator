@@ -60,6 +60,7 @@ concurrency:
 jobs:
   evidence:
     name: OpenShift Service CA and MLflow Handoff
+    if: github.repository == 'opendatahub-io/mlflow-operator'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: openshift-validation

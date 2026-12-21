@@ -75,7 +75,8 @@ echo "✅ Early validation failure preserves pre-existing Kind TLS files"
 
 mkdir "$TMP_DIR/failing-bin"
 cat > "$TMP_DIR/failing-bin/cp" <<'EOF'
-#!/usr/bin/env bash
+#!/bin/bash
+set -eu
 source_path="${1:-}"
 destination=""
 for arg in "$@"; do
@@ -83,6 +84,7 @@ for arg in "$@"; do
 done
 if [ "$source_path" = "$FAILING_CP_SOURCE" ]; then
   printf 'partial snapshot\n' > "$destination"
+  printf 'injected incomplete params.env snapshot\n' >&2
   exit 1
 fi
 exec /bin/cp "$@"
@@ -104,6 +106,10 @@ if [ "$status" -eq 0 ]; then
   cat "$TMP_DIR/params-output" >&2
   exit 1
 fi
+grep -q 'injected incomplete params.env snapshot' "$TMP_DIR/params-output" || {
+  cat "$TMP_DIR/params-output" >&2
+  exit 1
+}
 cmp "$ORIGINAL_DIR/params.env" "$PARAMS_ENV"
 cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
 cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"

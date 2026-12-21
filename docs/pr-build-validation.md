@@ -4,6 +4,11 @@
 declared in this repository, then proves the operator image can reconcile the
 repo's own `MLflowOperator` module CR and an `MLflow` sample in Kind.
 
+Both this workflow and the manual OpenShift evidence workflow run only in
+`opendatahub-io/mlflow-operator`, including for PRs opened there from forks.
+If the workflow files are synced to `red-hat-data-services`, their jobs skip.
+Running validation against downstream release branches is a separate rollout.
+
 The workflow is intentionally narrower than the existing test suites. It does
 not re-run unit tests, the full Kind e2e suite, the integration matrix, or the
 code-generation workflows; it validates the build inputs and packaging
@@ -14,12 +19,11 @@ contracts those suites do not cover.
 The workflow resolves these values from `.tekton/*pull-request.yaml` on every
 run. Dockerfile paths are resolved relative to the Tekton `path-context` and
 then passed repo-relative to Docker, so neither the workflow nor the static
-checks hardcode a file name, repository, branch or Konflux pipeline URL. A role
-is derived from the `output-image` and tag first, then from the PipelineRun file
-name, so a fork may use its own registry path (`odh-mlflow-operator-rhel9`,
-`pull-request-pipelines`) without renaming anything. The tests target is
-optional; a repository with one PipelineRun treats it as the combined operator
-build and skips the tests-image job instead of failing target resolution.
+checks hardcode the Dockerfile or context. A role is derived from the
+`output-image` and tag first, then from the PipelineRun file name. The ODH
+workflow requires both roles, and on a pull request both PipelineRuns must
+cover the PR's base branch. If only one covers the branch, target resolution
+fails before provenance waits for an image Konflux cannot publish.
 
 | Target | PipelineRun | Image | Dockerfile | Context | Hermetic | Platforms |
 |---|---|---|---|---|---|---|
@@ -27,19 +31,16 @@ build and skips the tests-image job instead of failing target resolution.
 | MLflow tests | `.tekton/mlflow-tests-pull-request.yaml` | `quay.io/opendatahub/mlflow-tests:odh-pr` | `mlflow-tests/images/Dockerfile.konflux` | `.` | `false` (explicit) | `linux/x86_64` (pipeline default) |
 
 Both PipelineRuns delegate to
-`odh-konflux-central/pipeline/multi-arch-container-build.yaml`; the validator
-accepts the `pipelines/` spelling used by `red-hat-data-services/konflux-central`
-as well. Despite the pipeline name, its current default is one platform,
-`linux/x86_64`; the simulator maps the first declared platform to Docker and
-requires that the resolved list contains an `amd64` entry, so a multi-arch list
-such as `linux/x86_64` + `linux-m2xlarge/arm64` is built locally for `amd64`.
+`odh-konflux-central/pipeline/multi-arch-container-build.yaml`. Despite the
+pipeline name, its current default is one platform, `linux/x86_64`. CI requires
+an `amd64` entry and selects it even if Konflux lists `arm64` first.
 
 ## Jobs
 
 | Job | What it proves |
 |---|---|
 | `Check Skip Condition` | Reads PipelineRun branch coverage and runs the documentation-only classifier from a trusted base-branch checkout. Branches the base policy already excludes may skip; on a covered branch, a candidate that removes required coverage fails. Otherwise skips only when the trusted classifier finds every changed path is known documentation. A PipelineRun whose trigger cannot be parsed is reported as not covered instead of aborting the decision. |
-| `Resolve Konflux Targets` | Parses every PR PipelineRun, maps the available operator/tests roles, and exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
+| `Resolve Konflux Targets` | Requires both ODH roles and checks that each covers the PR base branch. Exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
 | `Static Build Contracts` | Tekton inputs, COPY sources, image content/entrypoint contracts, Go module alignment, supported-version alignment, ServiceMonitor scheme, generator delegation and Kind prerequisites. |
 | `Hermetic Build Preflight` | Populates one isolated module cache, then builds root `cmd/main.go` and the `api` module with `GOPROXY=off`. |
 | `Build and Validate Operator Image` | Builds the exact Tekton operator target, runs `/manager --help`, checks `/charts/mlflow`, and uploads the image artifact. |
@@ -73,9 +74,8 @@ The helper checks:
   Clauses this helper does not model (`konflux_cluster`, GitHub file filters)
   only narrow a conjunction and are tolerated. A missing `target_branch` covers
   any branch and a missing `target_url` defaults to the PipelineRun repository
-  annotation, which is how the RHDS PipelineRuns declare their trigger. Branch
-  coverage evaluates those constraints against the base ref instead of
-  comparing a single literal.
+  annotation. Branch coverage evaluates those constraints against the base ref
+  instead of comparing a single literal.
 - A pull request whose base branch is not built by the base branch's discovered
   PR PipelineRuns skips validation instead of waiting for images that Konflux
   will never publish. That skip decision comes from the trusted base branch,
@@ -83,9 +83,9 @@ The helper checks:
   removes required coverage fails instead of skipping.
 - Every PipelineRun uses resolver `git`, the `pipeline/` or `pipelines/`
   external pipeline path, an explicit `hermetic` true/false value, and a
-  platform list that contains `amd64`. The resolver URL is allowed to differ
-  between ODH and RHDS, and hermetic pipelines are accepted because the offline
-  preflight populates its own module cache before building with `GOPROXY=off`.
+  platform list that contains `amd64`. Hermetic pipelines are accepted because
+  the offline preflight populates its own module cache before building with
+  `GOPROXY=off`.
 - Every local `COPY`/`ADD` source, including Dockerfile JSON-array operands,
   exists under the Tekton context; globs cannot escape it. `COPY --from=...`
   sources are checked by the image-content assertions instead.
@@ -139,13 +139,13 @@ gap:
 
 1. Resolves the commit-templated `additional-tags` entry declared by each
    PipelineRun, replacing `{{revision}}` with the pull-request head SHA. If a
-   fork omits `additional-tags`, the declared `output-image` is used only to
+   PipelineRun omits `additional-tags`, the declared `output-image` is used only to
    locate a digest; while the mutable tag still points at an older attested
    revision, the verifier keeps polling without accepting those claims, so the
    attestation and resolved digest remain the trust roots.
-2. Requires a trusted public key and runs Cosign against the DSSE payload
-   returned from Cosign's verified output after first waiting for the `.att`
-   manifest to publish. Every consulted `output-image` repository must sit
+2. Waits for the `.att` manifest. If a trusted public key is configured, runs
+   Cosign and uses its verified DSSE output; otherwise the summary reports
+   `unverified registry payload`. Every consulted `output-image` repository must sit
    under `TRUSTED_REGISTRY` (default `quay.io/opendatahub`), so a candidate
    cannot redirect the attestation lookup at a registry it controls.
 3. Requires the resolved image digest to be an attestation subject and checks
@@ -199,11 +199,13 @@ The workflow requires:
 - the exact 40-character candidate source SHA and a GitHub HTTPS repository URL;
 - the candidate operator and intended MLflow image, each pinned by `@sha256`
   digest under the repository variable `TRUSTED_REGISTRY` (default
-  `quay.io/opendatahub`), plus the Konflux tests image when the target
-  configuration has a tests role (that image is recorded, not executed);
+  `quay.io/opendatahub`);
 - the production overlay name under `config/overlays` (default `openshift`);
 - the exact `oc whoami --show-server` value for a disposable cluster; and
 - optionally a StorageClass for the MLflow PVC.
+
+For the ODH rollout, also supply the Konflux tests image digest so the evidence
+records it; the workflow does not execute that image.
 
 The workflow and `validate-openshift.sh` reject a namespace, overlay or
 storage-class value that is not a DNS-1123 label before rendering or applying
@@ -235,10 +237,7 @@ The rollout order is therefore:
 1. Merge this workflow change with `Build Validation Summary` still optional.
 2. Let the PR validation publish `konflux-provenance.json` for the candidate.
 3. Dispatch `OpenShift Validation Evidence` with that source SHA and with the
-   operator digest from the artifact plus the intended MLflow digest. Include
-   the tests digest when the target configuration has a tests role; an
-   operator-only combined-pipeline fork omits `tests_image` because its
-   provenance artifact has no tests role.
+   operator and tests digests from the artifact plus the intended MLflow digest.
 4. Attach the OpenShift artifact, then enable only `Build Validation Summary`
    as the required module check. Do not require the Kind job by itself.
 

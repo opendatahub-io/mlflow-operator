@@ -54,7 +54,7 @@ load_target() {
   # a cross-job projection, so clear inherited values and accept only fields
   # emitted by a resolver call that actually succeeded.
   unset SIM_TARGET_IMAGE SIM_TARGET_DOCKERFILE SIM_TARGET_CONTEXT \
-    SIM_TARGET_HERMETIC SIM_TARGET_PLATFORMS SIM_TARGET_PIPELINE_RUN
+    SIM_TARGET_HERMETIC SIM_TARGET_DOCKER_PLATFORM SIM_TARGET_PIPELINE_RUN
   if ! output="$(python3 "$HELPER" target-env "$role")"; then
     die "failed to resolve the Konflux target for role '$role'"
   fi
@@ -76,19 +76,8 @@ load_target() {
   : "${SIM_TARGET_DOCKERFILE:?target dockerfile was not resolved}"
   : "${SIM_TARGET_CONTEXT:?target context was not resolved}"
   : "${SIM_TARGET_HERMETIC:?target hermetic flag was not resolved}"
-  : "${SIM_TARGET_PLATFORMS:?target platforms was not resolved}"
+  : "${SIM_TARGET_DOCKER_PLATFORM:?target Docker platform was not resolved}"
   : "${SIM_TARGET_PIPELINE_RUN:?target PipelineRun was not resolved}"
-}
-
-docker_platform() {
-  # Konflux platform entries carry runner sizes (linux-extra-fast/amd64,
-  # linux-m2xlarge/arm64); Docker only needs the architecture.
-  local platform="${1%%,*}"
-  case "${platform##*/}" in
-    x86_64|amd64) printf '%s\n' linux/amd64 ;;
-    aarch64|arm64) printf '%s\n' linux/arm64 ;;
-    *) die "unsupported Konflux build platform: $platform" ;;
-  esac
 }
 
 run_static() {
@@ -267,7 +256,7 @@ run_image() {
   load_target "$role"
   docker info >/dev/null 2>&1 || die "Docker daemon is not available"
 
-  platform="$(docker_platform "$SIM_TARGET_PLATFORMS")"
+  platform="$SIM_TARGET_DOCKER_PLATFORM"
   echo "=== Building $role image from Konflux target ==="
   info "pipelineRun=$SIM_TARGET_PIPELINE_RUN dockerfile=$SIM_TARGET_DOCKERFILE context=$SIM_TARGET_CONTEXT platform=$platform"
   info "image=$SIM_TARGET_IMAGE"

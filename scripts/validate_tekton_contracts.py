@@ -19,6 +19,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -241,6 +242,21 @@ def strip_cel_parens(text: str) -> str:
     return text
 
 
+def cel_conjuncts(text: str) -> Iterator[str]:
+    text = strip_cel_parens(text)
+    # CEL's || binds less tightly than &&. Keep a top-level disjunction
+    # intact so the caller can reject alternatives that mix fields.
+    if len(split_cel(text, "||")) > 1:
+        yield text
+        return
+    parts = split_cel(text, "&&")
+    if len(parts) > 1:
+        for part in parts:
+            yield from cel_conjuncts(part)
+    elif parts:
+        yield text
+
+
 def pull_request_trigger(
     relative: str, document: dict[str, Any]
 ) -> dict[str, FieldConstraint]:
@@ -259,8 +275,8 @@ def pull_request_trigger(
         fail(f"{relative}: pull_request CEL trigger is missing")
     normalized = " ".join(expression.split())
     constraints: dict[str, FieldConstraint] = {}
-    for conjunct in split_cel(normalized, "&&"):
-        disjuncts = split_cel(strip_cel_parens(conjunct), "||")
+    for conjunct in cel_conjuncts(normalized):
+        disjuncts = split_cel(conjunct, "||")
         if len(disjuncts) > 1:
             parsed = [
                 FIELD_COMPARISON.match(strip_cel_parens(item)) for item in disjuncts
@@ -283,7 +299,7 @@ def pull_request_trigger(
             values = {match.group(3) for match in matches}
             conjunction = FieldConstraint(allowed=values)
         else:
-            match = FIELD_COMPARISON.match(strip_cel_parens(conjunct))
+            match = FIELD_COMPARISON.match(conjunct)
             if match is None:
                 continue
             field, operator, value = match.groups()
@@ -324,6 +340,8 @@ def assert_pull_request_trigger(
     document: dict[str, Any],
     branch_patterns: list[str],
     repository_url: str,
+    *,
+    base_ref: str | None = None,
 ) -> None:
     constraints = pull_request_trigger(relative, document)
     event = constraints.get("event")
@@ -351,10 +369,16 @@ def assert_pull_request_trigger(
                 f"{relative}: target branch {branch.describe()} is not accepted by "
                 f"{WORKFLOW_PATH} branch filters {branch_patterns!r}"
             )
+    if base_ref is not None:
+        covered, reason = trigger_covers(
+            constraints, event="pull_request", branch=base_ref, repository_url=expected_url
+        )
+        if not covered:
+            fail(f"{relative}: no Konflux PR build for base branch {base_ref!r}: {reason}")
 
 
 def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]:
-    root = ROOT if root is None else root
+    root = ROOT if root is None else root.resolve()
     files = sorted(root.glob(TEKTON_GLOB))
     if not files:
         fail(f"no Konflux PR PipelineRuns matched {TEKTON_GLOB}")
@@ -363,7 +387,10 @@ def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]
     for path in files:
         relative = str(path.relative_to(root))
         try:
-            document = yaml.safe_load((root / relative).read_text(encoding="utf-8"))
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root):
+                raise ValueError("PipelineRun path escapes the checkout")
+            document = yaml.safe_load(resolved.read_text(encoding="utf-8"))
             if not isinstance(document, dict):
                 raise ValueError(f"{relative} did not parse to a YAML mapping")
             if document.get("kind") != "PipelineRun":
@@ -371,7 +398,7 @@ def branch_coverage(base_ref: str, root: Path | None = None) -> tuple[bool, str]
             constraints = pull_request_trigger(relative, document)
             annotations = (document.get("metadata") or {}).get("annotations") or {}
             repository_url = annotation_repository_url(relative, annotations)
-        except (yaml.YAMLError, ValueError) as exc:
+        except (OSError, yaml.YAMLError, ValueError) as exc:
             fail(f"cannot parse {relative}: {exc}")
         except SystemExit:
             not_covered.append(f"{relative} (unreadable pull_request CEL trigger)")
@@ -437,6 +464,17 @@ def normalize_platforms(value: Any) -> list[str]:
     return platforms
 
 
+def docker_platform(platforms: list[str]) -> str:
+    # Konflux platform names can include a runner size; Docker needs only the
+    # architecture. The CI smoke tests are amd64, regardless of list order.
+    architectures = {platform.rsplit("/", 1)[-1] for platform in platforms}
+    if architectures & {"x86_64", "amd64"}:
+        return "linux/amd64"
+    if architectures & {"aarch64", "arm64"}:
+        return "linux/arm64"
+    fail(f"unsupported Konflux build platforms: {platforms!r}")
+
+
 def infer_role(
     relative: str, image: str, tags: list[str], *, combined_candidate: bool
 ) -> str | None:
@@ -468,7 +506,7 @@ def infer_role(
     return None
 
 
-def resolve_targets() -> dict[str, dict[str, Any]]:
+def resolve_targets(*, base_ref: str | None = None) -> dict[str, dict[str, Any]]:
     files = sorted(ROOT.glob(TEKTON_GLOB))
     if not files:
         fail(f"no Konflux PR PipelineRuns matched {TEKTON_GLOB}")
@@ -490,7 +528,7 @@ def resolve_targets() -> dict[str, dict[str, Any]]:
                 f"match GITHUB_REPOSITORY {configured_repository!r}"
             )
         assert_pull_request_trigger(
-            relative, document, branch_patterns, repository_url
+            relative, document, branch_patterns, repository_url, base_ref=base_ref
         )
 
         spec = document.get("spec", {}) or {}
@@ -640,7 +678,7 @@ def emit_target_env(role: str) -> None:
         "DOCKERFILE": target["dockerfile"],
         "CONTEXT": target["context"],
         "HERMETIC": target["hermetic"],
-        "PLATFORMS": ",".join(target["platforms"]),
+        "DOCKER_PLATFORM": docker_platform(target["platforms"]),
         "PIPELINE_RUN": target["pipelineRun"],
     }
     for key, value in values.items():
@@ -1532,11 +1570,7 @@ def assert_tekton_contracts() -> None:
             f"context={target['context']} hermetic={target['hermetic']} "
             f"platforms={','.join(target['platforms'])}"
         )
-        normalized_platforms = {
-            platform.rsplit("/", 1)[-1].replace("x86_64", "amd64")
-            for platform in target["platforms"]
-        }
-        if "amd64" not in normalized_platforms:
+        if docker_platform(target["platforms"]) != "linux/amd64":
             fail(
                 f"{role}: build-platforms={target['platforms']!r}; the simulator "
                 "requires an amd64 platform to build the candidate locally"
@@ -1579,7 +1613,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "targets":
-        print(json.dumps(resolve_targets(), indent=2, sort_keys=True))
+        print(json.dumps(resolve_targets(base_ref=args.base_ref), indent=2, sort_keys=True))
     elif args.command == "target-env":
         if not args.role:
             fail("target-env requires a role (operator or tests)")
