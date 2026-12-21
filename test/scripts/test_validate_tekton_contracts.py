@@ -406,6 +406,27 @@ class TektonSourceContractTest(unittest.TestCase):
 
         self.assertEqual(set(MODULE.resolve_targets(base_ref="main")), {"operator", "tests"})
 
+    def test_cel_rejects_unsupported_comparisons_of_modeled_fields(self):
+        operator, _ = self._pipeline_paths()
+        for constraint in ("!(target_branch == 'main')", "'release-1' == target_branch"):
+            with self.subTest(constraint=constraint):
+                self._replace_cel_expression(
+                    operator, f"event == 'pull_request' && {constraint}"
+                )
+                with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+                    MODULE.resolve_targets(base_ref="main")
+                self.assertIn("unsupported pull_request CEL comparison", error.getvalue())
+
+    def test_cel_ignores_field_names_in_unrelated_string_literals(self):
+        operator, _ = self._pipeline_paths()
+        self._replace_cel_expression(
+            operator,
+            'event == "pull_request" && target_branch == "main" && '
+            r'files.all.exists(x, x.matches("docs/\"target_branch\"/.*"))',
+        )
+
+        self.assertEqual(set(MODULE.resolve_targets(base_ref="main")), {"operator", "tests"})
+
     def test_output_image_outside_the_trusted_registry_is_rejected(self):
         for path in self._pipeline_paths():
             with self.subTest(path=path.name):

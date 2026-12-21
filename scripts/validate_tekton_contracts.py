@@ -142,7 +142,11 @@ def annotation_repository_url(relative: str, annotations: dict[str, Any]) -> str
 FIELD_COMPARISON = re.compile(
     r"""^(event|target_branch|target_url)\s*(==|!=)\s*(?:"([^"\\]*)"|'([^'\\]*)')$"""
 )
-MODELED_FIELD = re.compile(r"^(event|target_branch|target_url)\b")
+MODELED_FIELDS = frozenset({"event", "target_branch", "target_url"})
+CEL_TOKEN = re.compile(
+    r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?P<identifier>[A-Za-z_][A-Za-z0-9_]*)''',
+    re.DOTALL,
+)
 
 
 class FieldConstraint:
@@ -274,6 +278,12 @@ def parse_field_comparison(text: str) -> tuple[str, str, str] | None:
     return field, operator, double_quoted if double_quoted is not None else single_quoted
 
 
+def references_modeled_field(text: str) -> bool:
+    return any(
+        token.group("identifier") in MODELED_FIELDS for token in CEL_TOKEN.finditer(text)
+    )
+
+
 def pull_request_trigger(
     relative: str, document: dict[str, Any]
 ) -> dict[str, FieldConstraint]:
@@ -281,9 +291,9 @@ def pull_request_trigger(
 
     Konflux adds clauses such as ``konflux_cluster == "..."`` or GitHub file
     filters. Those can only narrow a conjunction, so a clause this helper does
-    not model is tolerated. A disjunction is different: it widens the trigger,
-    so every disjunct must compare the same field and a mixed-field OR is
-    rejected.
+    not model is tolerated only if it does not constrain a modeled field. A
+    disjunction widens the trigger, so every disjunct must compare the same
+    field and a mixed-field OR is rejected.
     """
 
     annotations = (document.get("metadata") or {}).get("annotations") or {}
@@ -316,7 +326,7 @@ def pull_request_trigger(
         else:
             comparison = parse_field_comparison(conjunct)
             if comparison is None:
-                if MODELED_FIELD.match(conjunct):
+                if references_modeled_field(conjunct):
                     fail(f"{relative}: unsupported pull_request CEL comparison {conjunct!r}")
                 continue
             field, operator, value = comparison
