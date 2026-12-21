@@ -98,32 +98,29 @@ jobs:
             echo "✅ Manual dispatch: validation will run"
           else
             trusted_script=trusted-base/scripts/validate_tekton_contracts.py
-            if [ -f "$trusted_script" ]; then
-              trusted_coverage="$(python3 "$trusted_script" branch-coverage --base-ref "$BASE_REF")"
-            else
-              echo "::warning::Trusted base branch predates the Konflux helper; reading its PipelineRuns with the candidate helper"
-              trusted_coverage="$(python3 scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF" --root trusted-base)"
+            trusted_scope=trusted-base/scripts/pr_build_scope.py
+            if [ ! -f "$trusted_script" ] || [ ! -f "$trusted_scope" ]; then
+              echo "::notice::Trusted base predates skip policy; running full validation."
+              printf '%s\n' skip=false 'reason=trusted skip policy not yet installed' >> "$GITHUB_OUTPUT"
+              exit 0
             fi
+
+            trusted_coverage="$(python3 "$trusted_script" branch-coverage --base-ref "$BASE_REF")"
             if [[ "$trusted_coverage" == skip=true* ]]; then
               printf '%s\n' "$trusted_coverage" >> "$GITHUB_OUTPUT"
               printf '%s\n' "$trusted_coverage"
-            else
-              coverage="$(python3 scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF")"
-              if [[ "$coverage" == skip=true* ]]; then
-                echo "❌ The candidate removes Konflux PR build coverage required by the base branch policy:" >&2
-                printf '%s\n' "$coverage" >&2
-                exit 1
-              fi
-              trusted_scope=trusted-base/scripts/pr_build_scope.py
-              if [ -f "$trusted_scope" ]; then
-                decision="$(python3 "$trusted_scope" --base-ref "$BASE_REF")"
-              else
-                echo "::warning::Trusted base branch predates scripts/pr_build_scope.py; running the candidate copy"
-                decision="$(python3 scripts/pr_build_scope.py --base-ref "$BASE_REF")"
-              fi
-              printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
-              printf '%s\n' "$decision"
+              exit 0
             fi
+
+            coverage="$(python3 scripts/validate_tekton_contracts.py branch-coverage --base-ref "$BASE_REF")"
+            if [[ "$coverage" == skip=true* ]]; then
+              echo "❌ The candidate removes Konflux PR build coverage required by the base branch policy:" >&2
+              printf '%s\n' "$coverage" >&2
+              exit 1
+            fi
+            decision="$(python3 "$trusted_scope" --base-ref "$BASE_REF")"
+            printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "$decision"
           fi
 
   resolve-targets:
@@ -225,7 +222,6 @@ jobs:
           python3 test/scripts/test_deploy_configuration.py
           python3 test/scripts/test_validate_tekton_contracts.py
           python3 test/scripts/test_verify_konflux_provenance.py
-          test/scripts/test_summarize_pr_build.sh
           test/scripts/test_validate_build_cleanup.sh
 
   konflux-provenance:
@@ -601,8 +597,6 @@ jobs:
     name: Build Validation Summary
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     needs:
       - check-skip
       - resolve-targets
@@ -614,29 +608,13 @@ jobs:
       - konflux-provenance
     if: always() && github.repository == 'opendatahub-io/mlflow-operator'
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.CHECKOUT_REF }}
-          persist-credentials: false
-
-      - name: Checkout trusted base policy
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.base_ref }}
-          path: trusted-base
-          fetch-depth: 1
-          persist-credentials: false
-
+      # Decide from GitHub's job results without checking out or running PR code.
       - name: Check results
         env:
           CHECK_SKIP: ${{ needs.check-skip.result }}
           SKIP: ${{ needs.check-skip.outputs.should-skip }}
           REASON: ${{ needs.check-skip.outputs.reason }}
           RESOLVE: ${{ needs.resolve-targets.result }}
-          OPERATOR_AVAILABLE: ${{ needs.resolve-targets.outputs.operator-available }}
-          TESTS_AVAILABLE: ${{ needs.resolve-targets.outputs.tests-available }}
           STATIC: ${{ needs.static-contracts.result }}
           HERMETIC: ${{ needs.go-hermetic-preflight.result }}
           OPERATOR_IMAGE: ${{ needs.operator-image.result }}
@@ -650,10 +628,56 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          trusted_script=trusted-base/scripts/summarize-pr-build.sh
-          if [ -f "$trusted_script" ]; then
-            bash "$trusted_script"
-          else
-            echo "::warning::Trusted base branch predates scripts/summarize-pr-build.sh; running the candidate copy"
-            bash scripts/summarize-pr-build.sh
+
+          require_result() {
+            local name="$1" actual="$2" expected="$3"
+            if [ "$actual" != "$expected" ]; then
+              echo "❌ $name was '${actual:-empty}'; expected '$expected'." >&2
+              exit 1
+            fi
+          }
+
+          describe_signature() {
+            case "$1" in
+              true) echo "cosign-verified" ;;
+              false) echo "unverified registry payload" ;;
+              *) echo "not available" ;;
+            esac
+          }
+
+          echo "## Konflux Build Simulation Results"
+          require_result "Skip evaluation" "$CHECK_SKIP" success
+          if [ "$SKIP" = true ]; then
+            for result in "$RESOLVE" "$STATIC" "$HERMETIC" "$OPERATOR_IMAGE" "$TESTS_IMAGE" "$OPERATOR_KIND" "$PROVENANCE"; do
+              require_result "Skipped validation job" "$result" skipped
+            done
+            printf '✅ Validation not required: %s\n' "$REASON"
+            exit 0
           fi
+          require_result "Skip decision" "$SKIP" false
+
+          echo "| Phase | Result |"
+          echo "|-------|--------|"
+          echo "| Konflux Targets | $RESOLVE |"
+          echo "| Static Contracts | $STATIC |"
+          echo "| Hermetic Preflight | $HERMETIC |"
+          echo "| Operator Image | $OPERATOR_IMAGE |"
+          echo "| MLflow Tests Image | $TESTS_IMAGE |"
+          echo "| Operator Integration (Kind) | $OPERATOR_KIND |"
+          echo "| Konflux Image Provenance | $PROVENANCE |"
+          echo "| Provenance Operator Image | ${PROVENANCE_OPERATOR_IMAGE:-not available} |"
+          echo "| Provenance Tests Image | ${PROVENANCE_TESTS_IMAGE:-not available} |"
+          echo "| Provenance Signatures | operator: $(describe_signature "$PROVENANCE_OPERATOR_SIGNATURE"); tests: $(describe_signature "$PROVENANCE_TESTS_SIGNATURE") |"
+
+          require_result "Konflux target resolution" "$RESOLVE" success
+          require_result "Static contracts" "$STATIC" success
+          require_result "Hermetic preflight" "$HERMETIC" success
+          require_result "Operator image build" "$OPERATOR_IMAGE" success
+          require_result "MLflow tests image build" "$TESTS_IMAGE" success
+          require_result "Operator integration" "$OPERATOR_KIND" success
+          case "$EVENT_NAME" in
+            pull_request) require_result "Konflux provenance" "$PROVENANCE" success ;;
+            workflow_dispatch) require_result "Konflux provenance" "$PROVENANCE" skipped ;;
+            *) echo "❌ Unexpected event '$EVENT_NAME'; refusing to report success." >&2; exit 1 ;;
+          esac
+          echo "✅ All validations passed."

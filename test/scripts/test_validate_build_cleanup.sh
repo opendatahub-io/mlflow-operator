@@ -76,7 +76,7 @@ echo "✅ Early validation failure preserves pre-existing Kind TLS files"
 mkdir "$TMP_DIR/failing-bin"
 cat > "$TMP_DIR/failing-bin/cp" <<'EOF'
 #!/bin/bash
-set -eu
+set -euo pipefail
 source_path="${1:-}"
 destination=""
 for arg in "$@"; do

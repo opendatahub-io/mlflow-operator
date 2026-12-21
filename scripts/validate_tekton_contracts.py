@@ -140,8 +140,9 @@ def annotation_repository_url(relative: str, annotations: dict[str, Any]) -> str
 
 
 FIELD_COMPARISON = re.compile(
-    r'^(event|target_branch|target_url)\s*(==|!=)\s*"([^"]*)"$'
+    r"""^(event|target_branch|target_url)\s*(==|!=)\s*(?:"([^"\\]*)"|'([^'\\]*)')$"""
 )
+MODELED_FIELD = re.compile(r"^(event|target_branch|target_url)\b")
 
 
 class FieldConstraint:
@@ -196,6 +197,9 @@ def split_cel(text: str, operator: str) -> list[str]:
     while index < len(text):
         char = text[index]
         if quote:
+            if char == "\\":
+                index += 2
+                continue
             if char == quote:
                 quote = ""
             index += 1
@@ -221,10 +225,15 @@ def strip_cel_parens(text: str) -> str:
     while text.startswith("(") and text.endswith(")"):
         depth = 0
         quote = ""
+        escaped = False
         balanced = True
         for index, char in enumerate(text):
             if quote:
-                if char == quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
                     quote = ""
                 continue
             if char in {'"', "'"}:
@@ -257,6 +266,14 @@ def cel_conjuncts(text: str) -> Iterator[str]:
         yield text
 
 
+def parse_field_comparison(text: str) -> tuple[str, str, str] | None:
+    match = FIELD_COMPARISON.fullmatch(text)
+    if match is None:
+        return None
+    field, operator, double_quoted, single_quoted = match.groups()
+    return field, operator, double_quoted if double_quoted is not None else single_quoted
+
+
 def pull_request_trigger(
     relative: str, document: dict[str, Any]
 ) -> dict[str, FieldConstraint]:
@@ -278,17 +295,15 @@ def pull_request_trigger(
     for conjunct in cel_conjuncts(normalized):
         disjuncts = split_cel(conjunct, "||")
         if len(disjuncts) > 1:
-            parsed = [
-                FIELD_COMPARISON.match(strip_cel_parens(item)) for item in disjuncts
-            ]
+            parsed = [parse_field_comparison(strip_cel_parens(item)) for item in disjuncts]
             if any(match is None for match in parsed):
                 fail(
                     f"{relative}: pull_request CEL disjunction must only compare one "
                     f"of event/target_branch/target_url, got {conjunct!r}"
                 )
-            matches = [match for match in parsed if match is not None]
-            fields = {match.group(1) for match in matches}
-            operators = {match.group(2) for match in matches}
+            comparisons = [comparison for comparison in parsed if comparison is not None]
+            fields = {field for field, _, _ in comparisons}
+            operators = {operator for _, operator, _ in comparisons}
             if len(fields) != 1 or operators != {"=="}:
                 fail(
                     f"{relative}: pull_request CEL disjunction mixes "
@@ -296,13 +311,15 @@ def pull_request_trigger(
                     "the trigger covers"
                 )
             field = fields.pop()
-            values = {match.group(3) for match in matches}
+            values = {value for _, _, value in comparisons}
             conjunction = FieldConstraint(allowed=values)
         else:
-            match = FIELD_COMPARISON.match(conjunct)
-            if match is None:
+            comparison = parse_field_comparison(conjunct)
+            if comparison is None:
+                if MODELED_FIELD.match(conjunct):
+                    fail(f"{relative}: unsupported pull_request CEL comparison {conjunct!r}")
                 continue
-            field, operator, value = match.groups()
+            field, operator, value = comparison
             conjunction = FieldConstraint(
                 allowed={value} if operator == "==" else None,
                 forbidden=frozenset() if operator == "==" else frozenset({value}),

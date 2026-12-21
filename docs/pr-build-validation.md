@@ -39,7 +39,7 @@ an `amd64` entry and selects it even if Konflux lists `arm64` first.
 
 | Job | What it proves |
 |---|---|
-| `Check Skip Condition` | Reads PipelineRun branch coverage and runs the documentation-only classifier from a trusted base-branch checkout. Branches the base policy already excludes may skip; on a covered branch, a candidate that removes required coverage fails. Otherwise skips only when the trusted classifier finds every changed path is known documentation. A PipelineRun whose trigger cannot be parsed is reported as not covered instead of aborting the decision. |
+| `Check Skip Condition` | Reads PipelineRun branch coverage and runs the documentation-only classifier from a trusted base-branch checkout. If the base lacks the policy scripts, runs full validation. Branches the base policy already excludes may skip; on a covered branch, a candidate that removes required coverage fails. Otherwise skips only when the trusted classifier finds every changed path is known documentation. A PipelineRun whose trigger cannot be parsed is reported as not covered instead of aborting the decision. |
 | `Resolve Konflux Targets` | Requires both ODH roles and checks that each covers the PR base branch. Exposes their image, Dockerfile, context, hermetic and platform values to later jobs. |
 | `Static Build Contracts` | Tekton inputs, COPY sources, image content/entrypoint contracts, Go module alignment, supported-version alignment, ServiceMonitor scheme, generator delegation and Kind prerequisites. |
 | `Hermetic Build Preflight` | Populates one isolated module cache, then builds root `cmd/main.go` and the `api` module with `GOPROXY=off`. |
@@ -47,9 +47,9 @@ an `amd64` entry and selects it even if Konflux lists `arm64` first.
 | `Build and Validate MLflow Tests Image` | Builds the exact Tekton tests target, checks the entrypoint syntax, assets, tools, baked `MLFLOW_TEST_SUPPORTED_VERSION`, and the locked MLflow version. |
 | `Verify Konflux Image Provenance` | Resolves each PipelineRun's commit-templated tag (or output image when no extra tag is declared), fetches its registry attestation, and proves the attested source SHA, repository, PR, branch and build inputs match the checked-out PR head. |
 | `Operator Integration (Kind)` | Deploys the PR-built operator, enables the module controller, applies `MLflowOperator` and the repo MLflow sample, and asserts readiness plus both ServiceMonitors. |
-| `Build Validation Summary` | Fails if skip evaluation failed, if any required PR validation job did not run, or if a skipped job did not skip cleanly. Manual runs expect PR-only provenance to skip. This is the candidate required check, but only after the OpenShift evidence run below. |
+| `Build Validation Summary` | Checks job results directly in the workflow without checking out or executing repository scripts. Fails if skip evaluation failed, if any required PR validation job did not run, or if a skipped job did not skip cleanly. Manual runs expect PR-only provenance to skip. This is the candidate required check, but only after the OpenShift evidence run below. |
 
-Every checkout uses the pull-request head SHA, not GitHub's synthetic merge ref.
+Candidate source checkouts use the pull-request head SHA, not GitHub's synthetic merge ref.
 The workflow has pinned action SHAs, `persist-credentials: false` on every
 checkout, read-only job permissions, and no PR-controlled text inside a shell
 script. It has no matrix, so `fail-fast` does not apply.
@@ -80,7 +80,8 @@ The helper checks:
   PR PipelineRuns skips validation instead of waiting for images that Konflux
   will never publish. That skip decision comes from the trusted base branch,
   not the candidate: if the base policy covers the branch, a candidate that
-  removes required coverage fails instead of skipping.
+  removes required coverage fails instead of skipping. Until the base contains
+  both policy scripts, validation runs without granting a skip.
 - Every PipelineRun uses resolver `git`, the `pipeline/` or `pipelines/`
   external pipeline path, an explicit `hermetic` true/false value, and a
   platform list that contains `amd64`. Hermetic pipelines are accepted because
@@ -437,10 +438,10 @@ with `git diff` afterward; no injection remains.
 | Skip scope | Classified a Dockerfile or `Dockerfile.dockerignore` change alongside documentation | Validation remains required; PR title and labels are not inputs to the decision |
 | TLS cleanup | Ran operator validation without `kubectl` after creating disposable TLS files | Non-zero exit; both pre-existing files remain byte-for-byte identical |
 
-The extracted summary script is exercised for all-success, documentation-only
-skip, leaky skip, failed static gate, empty skip decision, failed provenance,
-manual dispatch, a repository without a tests target, and an unexpected tests
-result.
+The workflow's inline summary is exercised without a checkout. Regression tests
+cover all-success, documentation-only skip, a failed job during a skip, missing
+or failed required jobs (including both image builds), an empty skip decision,
+and manual dispatch without PR provenance.
 
 ## Local Usage
 

@@ -143,7 +143,7 @@ jobs:
           printf '%s\n' "$OPENSHIFT_KUBECONFIG" > "$kubeconfig"
           chmod 600 "$kubeconfig"
           echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
-          oc whoami --show-server
+          oc --kubeconfig="$kubeconfig" whoami --show-server
 
       - name: Validate OpenShift service CA and MLflow handoff
         env:

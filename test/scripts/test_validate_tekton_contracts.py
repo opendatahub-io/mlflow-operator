@@ -384,6 +384,28 @@ class TektonSourceContractTest(unittest.TestCase):
         self.assertFalse(MODULE.branch_coverage("release-1")[0])
         self.assertEqual(set(MODULE.resolve_targets(base_ref="main")), {"operator", "tests"})
 
+    def test_single_quoted_cel_branch_still_limits_the_target(self):
+        operator, _ = self._pipeline_paths()
+        self._replace_cel_expression(
+            operator,
+            "(event == 'pull_request' && target_branch == 'release-1')",
+        )
+
+        self.assertFalse(MODULE.branch_coverage("release-2")[0])
+        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+            MODULE.resolve_targets(base_ref="main")
+        self.assertIn("no Konflux PR build for base branch 'main'", error.getvalue())
+
+    def test_cel_disjunction_accepts_mixed_quote_delimiters(self):
+        for path in self._pipeline_paths():
+            self._replace_cel_expression(
+                path,
+                "(event == 'pull_request' || event == \"issue_comment\") && "
+                f"(target_branch == 'main' && target_url == '{UPSTREAM_REPOSITORY}')",
+            )
+
+        self.assertEqual(set(MODULE.resolve_targets(base_ref="main")), {"operator", "tests"})
+
     def test_output_image_outside_the_trusted_registry_is_rejected(self):
         for path in self._pipeline_paths():
             with self.subTest(path=path.name):
@@ -650,7 +672,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
                         step.get("with", {}).get("ref"), "${{ env.CHECKOUT_REF }}"
                     )
         self.assertGreater(candidate_checkouts, 0)
-        self.assertEqual(trusted_checkouts, 2)
+        self.assertEqual(trusted_checkouts, 1)
 
     def test_skip_evaluation_consults_pipeline_run_branch_coverage(self):
         steps = {
@@ -679,7 +701,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertIn(trusted, run)
         self.assertIn(candidate, run)
         self.assertLess(run.index(trusted), run.index(candidate))
-        self.assertIn("--root trusted-base", run)
+        self.assertNotIn("--root trusted-base", run)
         self.assertIn("The candidate removes Konflux PR build coverage", run)
 
     def test_docs_only_skip_uses_the_trusted_scope_classifier(self):
@@ -695,9 +717,38 @@ class WorkflowSourceContractTest(unittest.TestCase):
         trusted = 'python3 "$trusted_scope" --base-ref'
         candidate = "python3 scripts/pr_build_scope.py --base-ref"
         self.assertIn(trusted, run)
-        self.assertIn(candidate, run)
-        self.assertLess(run.index(trusted), run.index(candidate))
-        self.assertIn("predates scripts/pr_build_scope.py", run)
+        self.assertNotIn(candidate, run)
+
+    def test_missing_trusted_skip_policy_runs_full_validation(self):
+        steps = {step["name"]: step for step in self.workflow["jobs"]["check-skip"]["steps"]}
+        step = steps["Evaluate skip condition"]
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidate_scripts = root / "scripts"
+            candidate_scripts.mkdir()
+            for name in ("pr_build_scope.py", "validate_tekton_contracts.py"):
+                (candidate_scripts / name).write_text('raise AssertionError("candidate helper ran")\n')
+            git = root / "git"
+            git.write_text(f"#!/bin/bash\nprintf '%s\\n' {head}\n")
+            git.chmod(0o755)
+            output = root / "output"
+            completed = subprocess.run(
+                ["bash", "-e", "-c", step["run"]],
+                cwd=root,
+                env=os.environ | {
+                    "PATH": f"{root}:{os.environ['PATH']}",
+                    "EVENT_NAME": "pull_request",
+                    "EXPECTED_REF": head,
+                    "BASE_REF": "main",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(output.read_text().splitlines()[0], "skip=false")
 
     def test_summary_surfaces_signature_verification(self):
         provenance = self.workflow["jobs"]["konflux-provenance"]
@@ -712,7 +763,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertIn("PROVENANCE_OPERATOR_SIGNATURE", run_env)
         self.assertIn("PROVENANCE_TESTS_SIGNATURE", run_env)
 
-        script = (REPO_ROOT / "scripts/summarize-pr-build.sh").read_text()
+        script = summary["steps"][-1]["run"]
         self.assertIn("describe_signature()", script)
         self.assertIn("unverified registry payload", script)
         self.assertIn("| Provenance Signatures |", script)
@@ -783,6 +834,40 @@ class WorkflowSourceContractTest(unittest.TestCase):
             triggers["workflow_dispatch"]["inputs"]["tests_image"]["required"]
         )
 
+    def test_openshift_server_probe_uses_the_supplied_kubeconfig(self):
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github/workflows/openshift-validation.yml").read_text()
+        )
+        steps = {step["name"]: step for step in workflow["jobs"]["evidence"]["steps"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / "github-env"
+            kubeconfig = root / "kubeconfig"
+            oc = root / "oc"
+            oc.write_text(
+                '#!/bin/bash\nset -euo pipefail\n'
+                '[[ "$#" == 3 && "$1" == "--kubeconfig=$RUNNER_TEMP/kubeconfig" && '
+                '"$2" == whoami && "$3" == --show-server ]]\n'
+                '[[ "$(cat "$RUNNER_TEMP/kubeconfig")" == "test kubeconfig" ]]\n'
+            )
+            oc.chmod(0o755)
+
+            completed = subprocess.run(
+                ["bash", "-e", "-c", steps["Install disposable-cluster kubeconfig"]["run"]],
+                env=os.environ | {
+                    "PATH": f"{root}:{os.environ['PATH']}",
+                    "RUNNER_TEMP": tmp,
+                    "GITHUB_ENV": str(env_file),
+                    "OPENSHIFT_KUBECONFIG": "test kubeconfig",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(env_file.read_text(), f"KUBECONFIG={kubeconfig}\n")
+            self.assertEqual(kubeconfig.stat().st_mode & 0o777, 0o600)
+
     def test_openshift_inputs_reject_non_github_sources_and_untrusted_images(self):
         workflow = yaml.safe_load(
             (REPO_ROOT / ".github/workflows/openshift-validation.yml").read_text()
@@ -837,26 +922,52 @@ class WorkflowSourceContractTest(unittest.TestCase):
         }
         self.assertEqual(validate(**custom_registry).returncode, 0)
 
-    def test_summary_cannot_pass_without_provenance(self):
-        self.assertIn("konflux-provenance", self.workflow["jobs"]["summary"]["needs"])
-    def test_summary_runs_the_trusted_gate_script(self):
+    def test_summary_does_not_checkout_or_run_repository_scripts(self):
         summary = self.workflow["jobs"]["summary"]
-        steps = {step["name"]: step for step in summary["steps"]}
+        self.assertEqual([step["name"] for step in summary["steps"]], ["Check results"])
+        self.assertIn("konflux-provenance", summary["needs"])
+        self.assertNotIn("scripts/", summary["steps"][0]["run"])
 
-        trusted = steps["Checkout trusted base policy"]
-        self.assertEqual(trusted["if"], "github.event_name == 'pull_request'")
-        self.assertEqual(trusted["with"]["path"], "trusted-base")
-
-        run = steps["Check results"]["run"]
-        self.assertIn(
-            "trusted_script=trusted-base/scripts/summarize-pr-build.sh", run
-        )
-        self.assertIn('bash "$trusted_script"', run)
-        self.assertIn("bash scripts/summarize-pr-build.sh", run)
-        self.assertLess(
-            run.index('bash "$trusted_script"'),
-            run.index("bash scripts/summarize-pr-build.sh"),
-        )
+    def test_inline_summary_checks_all_platform_reported_results(self):
+        run = self.workflow["jobs"]["summary"]["steps"][0]["run"]
+        phases = ("RESOLVE", "STATIC", "HERMETIC", "OPERATOR_IMAGE", "TESTS_IMAGE", "OPERATOR_KIND", "PROVENANCE")
+        passed = dict.fromkeys(phases, "success") | {
+            "CHECK_SKIP": "success",
+            "SKIP": "false",
+            "REASON": "build-relevant changes detected",
+            "EVENT_NAME": "pull_request",
+            "PROVENANCE_OPERATOR_SIGNATURE": "false",
+            "PROVENANCE_TESTS_SIGNATURE": "true",
+        }
+        skipped = dict.fromkeys(phases, "skipped") | {
+            "SKIP": "true",
+            "REASON": "documentation-only changes",
+        }
+        cases = [
+            ({}, 0, "unverified registry payload; tests: cosign-verified"),
+            (skipped, 0, "documentation-only changes"),
+            (skipped | {"TESTS_IMAGE": "failure"}, 1, "Skipped validation job"),
+            ({"CHECK_SKIP": "failure"}, 1, "Skip evaluation"),
+            ({"SKIP": ""}, 1, "Skip decision"),
+            ({"EVENT_NAME": "workflow_dispatch", "PROVENANCE": "skipped"}, 0, "All validations passed"),
+            ({"EVENT_NAME": "workflow_dispatch"}, 1, "Konflux provenance"),
+        ]
+        for phase in phases:
+            for conclusion in ("skipped", "failure"):
+                cases.append(({phase: conclusion}, 1, "expected 'success'"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for overrides, status, message in cases:
+                with self.subTest(overrides=overrides):
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", run],
+                        cwd=tmp,
+                        env=os.environ | passed | overrides,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertIn(message, result.stdout + result.stderr)
 
     def test_provenance_cosign_verification_stays_optional(self):
         steps = {
@@ -1117,12 +1228,6 @@ class WorkflowSourceContractTest(unittest.TestCase):
         )
         self.assertEqual(
             check_results["env"]["EVENT_NAME"], "${{ github.event_name }}"
-        )
-        self.assertIn(
-            'bash "$trusted_script"', check_results["run"]
-        )
-        self.assertIn(
-            "bash scripts/summarize-pr-build.sh", check_results["run"]
         )
 
 
