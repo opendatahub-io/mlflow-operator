@@ -195,6 +195,8 @@ When garbage collection is enabled, the CronJob runs under a separate `mlflow-gc
 
 An MLflow workspace maps 1:1 to a Kubernetes namespace name. `spec.workspaceLabelSelector` chooses which namespaces the Kubernetes workspace provider exposes. When the field is set, the operator copies it to `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` on the MLflow server, the optional artifact server, and the garbage-collection and trace-archival Jobs. When it is unset, the provider does not apply a label selector.
 
+When the selector is unset, every namespace except the built-in exclusions is exposed as a workspace.
+
 The field is optional. The chart default is empty, so no label selector is set. `config/samples/mlflow_v1_mlflow_artifacts_server.yaml` uses `opendatahub.io/mlflow-workspace=true`.
 
 On OpenShift AI, data science projects are namespaces labeled `opendatahub.io/dashboard=true`. Set the selector to that label to expose those projects:
@@ -216,9 +218,9 @@ oc get mlflow mlflow -n redhat-ods-applications \
 
 `redhat-ods-applications` is not a workspace. It is the RHOAI platform namespace, and the workspace provider excludes names matching `redhat-ods-*` even when the labels match the selector. Use the data science project namespace instead.
 
-`opendatahub.io/global-mlflow-workspace` is a different label. Its value is the MLflow custom resource name and, when namespace RBAC is enabled, it drives view and edit RoleBindings for the shared prompt namespace. It does not choose which namespaces are workspaces. A namespace with that label must still pass `workspaceLabelSelector` and the name exclusions.
+`opendatahub.io/global-mlflow-workspace` is a different label. Its value is the MLflow custom resource name and, when namespace RBAC is enabled, it drives view and edit RoleBindings in that namespace. It does not choose which namespaces are workspaces. A namespace with that label must still pass `workspaceLabelSelector` and the name exclusions.
 
-The built-in exclusion patterns are `DEFAULT_NAMESPACE_EXCLUDE_GLOBS`. A namespace that is not a workspace is reported by `KubernetesWorkspaceProvider.get_workspace` as `RESOURCE_DOES_NOT_EXIST` (HTTP 404). The message starts with `Workspace '<name>' not found in the Kubernetes cluster.` Both are in the workspace provider: <https://github.com/kubeflow/mlflow-integration/blob/main/mlflow_kubernetes_plugins/workspace_plugin/provider.py>.
+The built-in exclusion patterns are `DEFAULT_NAMESPACE_EXCLUDE_GLOBS`. A namespace that is not a workspace is reported by `KubernetesWorkspaceProvider.get_workspace` as `RESOURCE_DOES_NOT_EXIST` (HTTP 404). The message starts with `Workspace '<name>' not found in the Kubernetes cluster.` Both are in the workspace provider: [`mlflow_kubernetes_plugins/workspace_plugin/provider.py`](https://github.com/kubeflow/mlflow-integration/blob/main/mlflow_kubernetes_plugins/workspace_plugin/provider.py).
 
 ### Operator RBAC Privileges
 
