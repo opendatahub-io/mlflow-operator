@@ -288,7 +288,7 @@ run_operator_integration() {
   local service_monitor_name="mlflow-metrics-monitor"
   local controller_deployment="mlflow-operator-controller-manager"
   local operator_pod="" pod="" value="" current_context=""
-  local private_kubeconfig="" memory_limit="" patch=""
+  local private_kubeconfig="" memory_limit="" patch="" wait_pid=""
   local git_dir backup_dir=""
   local tls_crt="$ROOT/.github/test-infra/overlays/kind/tls.crt"
   local tls_key="$ROOT/.github/test-infra/overlays/kind/tls.key"
@@ -350,6 +350,10 @@ PYLOCK
     local status=$? restore_failed=false cleanup_failed=false
     trap '' HUP INT TERM
     trap - EXIT
+    if [ -n "$wait_pid" ]; then
+      kill -TERM "$wait_pid" 2>/dev/null || true
+      wait "$wait_pid" 2>/dev/null || true
+    fi
     if [ -n "$private_kubeconfig" ]; then
       rm -f "$private_kubeconfig" || cleanup_failed=true
     fi
@@ -402,6 +406,17 @@ PYLOCK
 
   k() {
     kubectl --context "$context" "$@"
+  }
+
+  # Bash's wait builtin responds to trapped signals immediately. Run only the
+  # long readiness checks this way; deploy.py must finish its TLS writes first.
+  k_wait() {
+    local result=0
+    kubectl --context "$context" "$@" 9>&- &
+    wait_pid=$!
+    wait "$wait_pid" || result=$?
+    wait_pid=""
+    return "$result"
   }
 
   # deploy.py does not accept a context flag, so both it and the assertions
@@ -471,7 +486,7 @@ EOF
     --mlflow-image "$mlflow_image" \
     --mlflow-operator-image "$image" \
     --skip-mlflow-cr
-  k -n "$namespace" rollout status "deployment/$controller_deployment" --timeout=300s
+  k_wait -n "$namespace" rollout status "deployment/$controller_deployment" --timeout=300s
 
   value="$(k -n "$namespace" get "deployment/$controller_deployment" -o jsonpath='{.spec.template.spec.containers[?(@.name=="manager")].image}' 2>/dev/null || true)"
   assert_nonempty_eq "operator deployment image" "$image" "$value"
@@ -480,7 +495,7 @@ EOF
   k -n "$namespace" set env "deployment/$controller_deployment" \
     ENABLE_MLFLOW_OPERATOR_MODULE_CONTROLLER=true \
     APPLICATIONS_NAMESPACE="$namespace"
-  k -n "$namespace" rollout status "deployment/$controller_deployment" --timeout=300s
+  k_wait -n "$namespace" rollout status "deployment/$controller_deployment" --timeout=300s
   value="$(k -n "$namespace" get "deployment/$controller_deployment" -o jsonpath='{.spec.template.spec.containers[?(@.name=="manager")].env[?(@.name=="MLFLOW_IMAGE")].value}' 2>/dev/null || true)"
   assert_nonempty_eq "operator configured MLflow image" "$mlflow_image" "$value"
 
@@ -501,7 +516,7 @@ spec:
   gatewayName: data-science-gateway
   sectionTitle: OpenShift Open Data Hub
 EOF
-  k wait --for=condition=Ready mlflowoperator/default-mlflowoperator --timeout=300s
+  k_wait wait --for=condition=Ready mlflowoperator/default-mlflowoperator --timeout=300s
 
   value="$(k get mlflowoperator default-mlflowoperator -o jsonpath='{.metadata.finalizers}')"
   case "$value" in
@@ -580,8 +595,8 @@ PY
   done
   assert_nonempty_eq "MLflow deployment memory limit" "3Gi" "$memory_limit"
 
-  k -n "$namespace" rollout status deployment/mlflow --timeout=900s
-  k wait --for=condition=Available mlflow/mlflow --timeout=900s
+  k_wait -n "$namespace" rollout status deployment/mlflow --timeout=900s
+  k_wait wait --for=condition=Available mlflow/mlflow --timeout=900s
   assert_nonempty_eq "MLflow Available" "True" "$(k get mlflow mlflow -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')"
   assert_nonempty_eq "MLflow MLflowOperatorReady" "True" "$(k get mlflow mlflow -o jsonpath='{.status.conditions[?(@.type=="MLflowOperatorReady")].status}')"
 

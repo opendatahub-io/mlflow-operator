@@ -72,6 +72,20 @@ case "$*" in
     printf '%s\n' 'synthetic-kind-client-credentials'
     ;;
   'config view '*) exit 1 ;;
+  *'rollout status deployment/mlflow --timeout=900s')
+    if [ "${MOCK_WAIT_TERM:-0}" = 1 ]; then
+      exec "$REAL_PYTHON" -c '
+import os
+import signal
+import time
+
+with open(os.environ["WAIT_PID_WITNESS"], "w") as witness:
+    witness.write(str(os.getpid()))
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(30)
+'
+    fi
+    ;;
   *'get deployment/mlflow-operator-controller-manager'*'containers[?(@.name=="manager")].image}')
     echo "$OPERATOR_IMAGE"
     ;;
@@ -138,6 +152,7 @@ run_mock_kind() {
   local output="$1" overrides="${2:-$TMP_DIR/kind-bin}"
   PATH="$overrides:$TMP_DIR/kind-bin:$TMP_DIR/bin" TMPDIR="$TMP_DIR" \
     REAL_PYTHON="$real_python" KUBECONFIG_WITNESS="$TMP_DIR/kubeconfig-path" \
+    WAIT_PID_WITNESS="$TMP_DIR/wait-pid" \
     LOCK_PATH="$LOCK_PATH" PARAMS_ENV="$PARAMS_ENV" TLS_CRT="$TLS_CRT" TLS_KEY="$TLS_KEY" \
     OPERATOR_IMAGE=localhost/mlflow-operator:test \
     KIND_CLUSTER_NAME=mlflow-cleanup-test \
@@ -221,3 +236,18 @@ cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
 cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
 [ ! -e "$(cat "$TMP_DIR/kubeconfig-path")" ]
 echo '✅ A repeated signal during TLS restoration cannot interrupt cleanup'
+
+started=$SECONDS
+status=0
+MOCK_WAIT_TERM=1 run_mock_kind "$TMP_DIR/wait-term-output" || status=$?
+[ "$status" -eq 143 ]
+[ "$((SECONDS - started))" -lt 20 ]
+[ -s "$TMP_DIR/wait-pid" ]
+if kill -0 "$(cat "$TMP_DIR/wait-pid")" 2>/dev/null; then
+  echo 'The readiness check was not reaped' >&2
+  exit 1
+fi
+[ ! -e "$(cat "$TMP_DIR/kubeconfig-path")" ]
+cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
+cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
+echo '✅ TERM interrupts a post-deploy readiness wait and completes TLS cleanup promptly'
