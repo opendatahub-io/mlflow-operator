@@ -25,9 +25,8 @@ on:
         required: true
         type: string
       tests_image:
-        description: Konflux tests image pinned by @sha256 digest; omit when the target configuration has no tests role
-        required: false
-        default: ''
+        description: Required ODH Konflux tests image pinned by @sha256 digest
+        required: true
         type: string
       mlflow_image:
         description: Intended MLflow image pinned by @sha256 digest
@@ -164,15 +163,13 @@ jobs:
             --source-tree-sha "$SOURCE_TREE_SHA"
             --manifests-dir "$RUNNER_TEMP/source"
             --operator-image "$OPERATOR_IMAGE"
+            --tests-image "$TESTS_IMAGE"
             --mlflow-image "$MLFLOW_IMAGE"
             --expected-api-server "$EXPECTED_API_SERVER"
             --overlay "$OVERLAY"
             --namespace "$NAMESPACE"
             --evidence-file "$RUNNER_TEMP/openshift-evidence.json"
           )
-          if [ -n "$TESTS_IMAGE" ]; then
-            args+=(--tests-image "$TESTS_IMAGE")
-          fi
           if [ -n "$STORAGE_CLASS" ]; then
             args+=(--storage-class "$STORAGE_CLASS")
           fi

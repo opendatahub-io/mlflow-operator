@@ -53,7 +53,8 @@ trusted_registry="${trusted_registry%/}"
 
 assert_trusted_image "OPERATOR_IMAGE" "$operator_image"
 assert_trusted_image "MLFLOW_IMAGE" "$mlflow_image"
-if [ -n "$tests_image" ]; then
+# The protected ODH workflow requires both roles; local operator-only evidence may omit tests.
+if [ "${GITHUB_REPOSITORY:-}" = opendatahub-io/mlflow-operator ] || [ -n "$tests_image" ]; then
   assert_trusted_image "TESTS_IMAGE" "$tests_image"
 fi
 assert_dns1123_label "NAMESPACE" "$namespace"

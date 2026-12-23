@@ -287,10 +287,7 @@ run_operator_integration() (
   local controller_deployment="mlflow-operator-controller-manager"
   local operator_pod="" pod="" value="" current_context=""
   local private_kubeconfig="" memory_limit="" patch=""
-  local params_env="$ROOT/.github/test-infra/overlays/kind/params.env"
-  local lock_dir="$ROOT/.git/konflux-build-simulator-params.lock"
-  local lock_owned=false backup_dir=""
-  local params_snapshot_ready=false
+  local git_dir backup_dir=""
   local tls_crt="$ROOT/.github/test-infra/overlays/kind/tls.crt"
   local tls_key="$ROOT/.github/test-infra/overlays/kind/tls.key"
   local tls_snapshot_ready=false tls_crt_preexisting=false tls_key_preexisting=false
@@ -308,77 +305,62 @@ run_operator_integration() (
     k -n "$namespace" logs deployment/mlflow --tail=100 >&2 2>&1 || true
   }
 
-  # Serialize checkouts that snapshot the shared overlay params so overlapping
-  # local runs cannot race the snapshot or cleanup.
-  acquire_params_lock() {
-    local owner="" attempts=0
-    while ! mkdir "$lock_dir" 2>/dev/null; do
-      owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
-      if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
-        if [ "$attempts" -eq 0 ]; then
-          echo "Waiting for pid $owner to release $lock_dir" >&2
-        fi
-        attempts=$((attempts + 1))
-        if [ "$attempts" -ge 300 ]; then
-          die "timed out waiting for the params.env lock held by pid $owner"
-        fi
-        sleep 2
-        continue
-      fi
-      # A process can die before writing its pid. Give that window time to
-      # close, then remove only the lock's own contents.
-      if [ -z "$owner" ] && [ "$attempts" -lt 5 ]; then
-        attempts=$((attempts + 1))
-        sleep 1
-        continue
-      fi
-      rm -f "$lock_dir/pid"
-      rmdir "$lock_dir" 2>/dev/null || die "cannot clear stale params.env lock $lock_dir"
-    done
-    printf '%s\n' "$$" > "$lock_dir/pid" || {
-      rmdir "$lock_dir" 2>/dev/null || true
-      die "cannot record the params.env lock owner"
-    }
-    lock_owned=true
-  }
+  # Lock the worktree's TLS assets using the kernel. The subshell keeps FD 9
+  # open through cleanup; do not unlink the lock file between runs.
+  require_command git
+  require_command python3
+  git_dir="$(git -C "$ROOT" rev-parse --absolute-git-dir)" || die "cannot resolve the checkout Git directory"
+  exec 9>>"$git_dir/konflux-build-simulator-tls.lock"
+  python3 - <<'PYLOCK' || die "could not acquire the checkout TLS lock"
+import fcntl
+import sys
+import time
 
-  # shellcheck disable=SC2329  # invoked from the EXIT trap
-  release_params_lock() {
-    local owner=""
-    if [ "$lock_owned" = true ]; then
-      owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
-      if [ "$owner" = "$$" ]; then
-        rm -f "$lock_dir/pid"
-        rmdir "$lock_dir" 2>/dev/null || true
-      fi
-      lock_owned=false
+deadline = time.monotonic() + 600
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            sys.exit("timed out waiting for the checkout TLS lock")
+        time.sleep(min(1, remaining))
+PYLOCK
+
+  # shellcheck disable=SC2329  # invoked from cleanup
+  restore_tls() {
+    local backup="$1" destination="$2" preexisting="$3" staged
+    if [ "$preexisting" = false ]; then
+      rm -f "$destination"
+      return
+    fi
+    staged="$(mktemp "${destination}.restore.XXXXXX")" || return 1
+    if ! cp -p "$backup" "$staged" ||
+      ! python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$staged" "$destination"; then
+      rm -f "$staged"
+      return 1
     fi
   }
 
   # shellcheck disable=SC2329  # invoked from the EXIT trap
   cleanup() {
-    local status=$?
+    local status=$? restore_failed=false
     trap - EXIT
-    if [ "$params_snapshot_ready" = true ] && [ -f "$backup_dir/params.env" ]; then
-      cp "$backup_dir/params.env" "$params_env" 2>/dev/null || true
-    fi
     if [ -n "$private_kubeconfig" ]; then
-      rm -f "$private_kubeconfig"
+      rm -f "$private_kubeconfig" || status=1
     fi
     if [ "$tls_snapshot_ready" = true ]; then
-      if [ "$tls_crt_preexisting" = true ]; then
-        cp "$backup_dir/tls.crt" "$tls_crt" 2>/dev/null || true
-      else
-        rm -f "$tls_crt"
-      fi
-      if [ "$tls_key_preexisting" = true ]; then
-        cp "$backup_dir/tls.key" "$tls_key" 2>/dev/null || true
-      else
-        rm -f "$tls_key"
-      fi
+      restore_tls "$backup_dir/tls.crt" "$tls_crt" "$tls_crt_preexisting" || restore_failed=true
+      restore_tls "$backup_dir/tls.key" "$tls_key" "$tls_key_preexisting" || restore_failed=true
     fi
-    rm -rf "$backup_dir"
-    release_params_lock
+    if [ "$restore_failed" = true ]; then
+      echo "❌ TLS restoration failed; backups retained in $backup_dir" >&2
+      status=1
+    elif [ -n "$backup_dir" ]; then
+      rm -rf "$backup_dir" || status=1
+    fi
+    exec 9>&-
     if [ "$status" -ne 0 ]; then
       dump_diagnostics || true
     fi
@@ -386,22 +368,18 @@ run_operator_integration() (
   }
   trap cleanup EXIT
 
-  acquire_params_lock
   backup_dir="$(mktemp -d)"
-  cp "$params_env" "$backup_dir/params.env"
-  params_snapshot_ready=true
   if [ -e "$tls_crt" ]; then
-    cp "$tls_crt" "$backup_dir/tls.crt"
+    cp -p "$tls_crt" "$backup_dir/tls.crt"
     tls_crt_preexisting=true
   fi
   if [ -e "$tls_key" ]; then
-    cp "$tls_key" "$backup_dir/tls.key"
+    cp -p "$tls_key" "$backup_dir/tls.key"
     tls_key_preexisting=true
   fi
   tls_snapshot_ready=true
 
   require_command kubectl
-  require_command python3
   require_command kustomize
   require_command envsubst
   require_command openssl

@@ -894,11 +894,10 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertIn('"$RUNNER_TEMP/source/config/overlays/$OVERLAY"', fetch["run"])
         self.assertNotIn("${{ inputs.overlay }}", fetch["run"])
         validate = steps["Validate OpenShift service CA and MLflow handoff"]
-        self.assertIn('if [ -n "$TESTS_IMAGE" ]', validate["run"])
-        self.assertIn('args+=(--tests-image "$TESTS_IMAGE")', validate["run"])
+        self.assertIn('--tests-image "$TESTS_IMAGE"', validate["run"])
         self.assertEqual(workflow["env"]["TRUSTED_REGISTRY"], "${{ vars.TRUSTED_REGISTRY || 'quay.io/opendatahub' }}")
         self.assertEqual(triggers["workflow_dispatch"]["inputs"]["overlay"]["default"], "openshift")
-        self.assertFalse(
+        self.assertTrue(
             triggers["workflow_dispatch"]["inputs"]["tests_image"]["required"]
         )
 
@@ -944,6 +943,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
         script = REPO_ROOT / "scripts/validate-openshift-inputs.sh"
         digest = "sha256:" + "a" * 64
         valid = {
+            "GITHUB_REPOSITORY": "opendatahub-io/mlflow-operator",
             "SOURCE_SHA": "b" * 40,
             "SOURCE_REPOSITORY": "https://github.com/opendatahub-io/mlflow-operator.git",
             "OPERATOR_IMAGE": f"quay.io/opendatahub/mlflow-operator@{digest}",
@@ -968,7 +968,12 @@ class WorkflowSourceContractTest(unittest.TestCase):
             )
 
         self.assertEqual(validate().returncode, 0)
-        self.assertEqual(validate(TESTS_IMAGE="").returncode, 0)
+        missing_tests = validate(TESTS_IMAGE="")
+        self.assertNotEqual(missing_tests.returncode, 0)
+        self.assertIn("TESTS_IMAGE", missing_tests.stderr)
+        self.assertEqual(
+            validate(GITHUB_REPOSITORY="example/operator-only", TESTS_IMAGE="").returncode, 0
+        )
         for updates in (
             {"SOURCE_REPOSITORY": "file:///tmp/repo"},
             {"OPERATOR_IMAGE": f"quay.io/untrusted/mlflow-operator@{digest}"},

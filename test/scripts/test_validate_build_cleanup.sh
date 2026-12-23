@@ -5,7 +5,13 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 ROOT="$TMP_DIR/checkout"
-mkdir -p "$ROOT/.git" "$ROOT/scripts" "$ROOT/.github/test-infra/overlays/kind"
+git init -q "$TMP_DIR/repository"
+git -C "$TMP_DIR/repository" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
+  commit -q --no-gpg-sign --allow-empty -m fixture
+git -C "$TMP_DIR/repository" worktree add -q --detach "$ROOT"
+[ -f "$ROOT/.git" ]
+LOCK_PATH="$(git -C "$ROOT" rev-parse --absolute-git-dir)/konflux-build-simulator-tls.lock"
+mkdir -p "$ROOT/scripts" "$ROOT/.github/test-infra/overlays/kind"
 cp "$REPO/scripts/validate-build.sh" "$ROOT/scripts/"
 cp "$REPO/.github/test-infra/overlays/kind/params.env" "$ROOT/.github/test-infra/overlays/kind/"
 TLS_CRT="$ROOT/.github/test-infra/overlays/kind/tls.crt"
@@ -19,7 +25,8 @@ cp "$TLS_CRT" "$TMP_DIR/expected-tls.crt"
 cp "$TLS_KEY" "$TMP_DIR/expected-tls.key"
 
 mkdir "$TMP_DIR/bin"
-for command in cat cp dirname mkdir mktemp rm rmdir; do
+real_python="$(command -v python3)"
+for command in cat cp dirname git mktemp python3 rm; do
   ln -s "$(command -v "$command")" "$TMP_DIR/bin/$command"
 done
 
@@ -44,51 +51,9 @@ grep -q 'required command not found: kubectl' "$TMP_DIR/output" || {
 cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
 cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
 cmp "$TMP_DIR/expected-params.env" "$PARAMS_ENV"
+[ -f "$LOCK_PATH" ]
 
 echo "✅ Early validation failure preserves pre-existing Kind TLS files"
-
-mkdir "$TMP_DIR/failing-bin"
-cat > "$TMP_DIR/failing-bin/cp" <<'EOF'
-#!/bin/bash
-set -euo pipefail
-source_path="${1:-}"
-destination=""
-for arg in "$@"; do
-  destination="$arg"
-done
-if [ "$source_path" = "$FAILING_CP_SOURCE" ]; then
-  printf 'partial snapshot\n' > "$destination"
-  printf 'injected incomplete params.env snapshot\n' >&2
-  exit 1
-fi
-exec /bin/cp "$@"
-EOF
-chmod +x "$TMP_DIR/failing-bin/cp"
-
-set +e
-PATH="$TMP_DIR/failing-bin:$TMP_DIR/bin" \
-  FAILING_CP_SOURCE="$PARAMS_ENV" \
-  OPERATOR_IMAGE=localhost/mlflow-operator:test \
-  KIND_CLUSTER_NAME=mlflow-cleanup-test \
-  MLFLOW_IMAGE=localhost/mlflow@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-  /bin/bash "$ROOT/scripts/validate-build.sh" operator >"$TMP_DIR/params-output" 2>&1
-status=$?
-set -e
-
-if [ "$status" -eq 0 ]; then
-  echo "expected operator validation to fail when the params.env snapshot cannot be copied" >&2
-  cat "$TMP_DIR/params-output" >&2
-  exit 1
-fi
-grep -q 'injected incomplete params.env snapshot' "$TMP_DIR/params-output" || {
-  cat "$TMP_DIR/params-output" >&2
-  exit 1
-}
-cmp "$TMP_DIR/expected-params.env" "$PARAMS_ENV"
-cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
-cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
-
-echo "✅ Failed params.env snapshot does not overwrite the original"
 
 mkdir "$TMP_DIR/kind-bin"
 for command in awk chmod grep tail; do
@@ -123,6 +88,7 @@ cat > "$TMP_DIR/kind-bin/python3" <<'EOF'
 set -euo pipefail
 case "$*" in
   '-c import yaml'|'-c import kubernetes') ;;
+  -|'-c import os, sys; os.replace('* ) exec "$REAL_PYTHON" "$@" ;;
   *'/validate_tekton_contracts.py target-env operator')
     printf 'SIM_TARGET_IMAGE=%s\n' "$OPERATOR_IMAGE"
     printf '%s\n' SIM_TARGET_DOCKERFILE=Dockerfile SIM_TARGET_CONTEXT=. \
@@ -132,22 +98,40 @@ case "$*" in
   *'/deploy.py '*)
     grep -qx synthetic-kind-client-credentials "$KUBECONFIG"
     printf '%s\n' "$KUBECONFIG" > "$KUBECONFIG_WITNESS"
+    "$REAL_PYTHON" - "$LOCK_PATH" <<'PYLOCK'
+import fcntl
+import sys
+
+with open(sys.argv[1], "rb") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        sys.exit("the worktree TLS lock was not held during deployment")
+PYLOCK
+    printf '%s\n' 'developer params change' > "$PARAMS_ENV"
+    printf '%s\n' 'generated certificate' > "$TLS_CRT"
+    printf '%s\n' 'generated key' > "$TLS_KEY"
     ;;
   *) exit 1 ;;
 esac
 EOF
 chmod +x "$TMP_DIR/kind-bin/kubectl" "$TMP_DIR/kind-bin/python3"
 
-real_python="$(command -v python3)"
-set +e
-PATH="$TMP_DIR/kind-bin:$TMP_DIR/bin" \
-  REAL_PYTHON="$real_python" KUBECONFIG_WITNESS="$TMP_DIR/kubeconfig-path" \
-  OPERATOR_IMAGE=localhost/mlflow-operator:test \
-  KIND_CLUSTER_NAME=mlflow-cleanup-test \
-  MLFLOW_IMAGE=localhost/mlflow@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-  /bin/bash "$ROOT/scripts/validate-build.sh" operator >"$TMP_DIR/kind-output" 2>&1
-status=$?
-set -e
+run_mock_kind() {
+  local output="$1" overrides="${2:-$TMP_DIR/kind-bin}"
+  PATH="$overrides:$TMP_DIR/kind-bin:$TMP_DIR/bin" TMPDIR="$TMP_DIR" \
+    REAL_PYTHON="$real_python" KUBECONFIG_WITNESS="$TMP_DIR/kubeconfig-path" \
+    LOCK_PATH="$LOCK_PATH" PARAMS_ENV="$PARAMS_ENV" TLS_CRT="$TLS_CRT" TLS_KEY="$TLS_KEY" \
+    OPERATOR_IMAGE=localhost/mlflow-operator:test \
+    KIND_CLUSTER_NAME=mlflow-cleanup-test \
+    MLFLOW_IMAGE=localhost/mlflow@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    /bin/bash "$ROOT/scripts/validate-build.sh" operator >"$output" 2>&1
+}
+
+status=0
+run_mock_kind "$TMP_DIR/kind-output" || status=$?
 
 if [ "$status" -eq 0 ] || \
   ! grep -q 'operator configured MLflow image=' "$TMP_DIR/kind-output" || \
@@ -164,3 +148,36 @@ if grep -q synthetic-kind-client-credentials "$TMP_DIR/kind-output"; then
 fi
 
 echo '✅ Deployment receives a private kubeconfig and validates the named manager container'
+
+cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
+cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
+grep -qx 'developer params change' "$PARAMS_ENV"
+echo '✅ Linked worktree TLS lock protects restoration without overwriting params.env'
+
+mkdir "$TMP_DIR/failing-bin"
+cat > "$TMP_DIR/failing-bin/cp" <<'EOF'
+#!/bin/bash
+case "${3:-}" in
+  "$TLS_CRT".restore.*) exit 1 ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$TMP_DIR/failing-bin/cp"
+status=0
+run_mock_kind "$TMP_DIR/restore-output" "$TMP_DIR/failing-bin" || status=$?
+[ "$status" -ne 0 ]
+backup_dir="$(sed -n 's/^.*TLS restoration failed; backups retained in //p' "$TMP_DIR/restore-output")"
+[ -n "$backup_dir" ]
+cmp "$TMP_DIR/expected-tls.crt" "$backup_dir/tls.crt"
+cmp "$TMP_DIR/expected-tls.key" "$backup_dir/tls.key"
+grep -qx 'generated certificate' "$TLS_CRT"
+cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
+[ ! -e "$(cat "$TMP_DIR/kubeconfig-path")" ]
+"$real_python" - "$LOCK_PATH" <<'PYLOCK'
+import fcntl
+import sys
+
+with open(sys.argv[1], "rb") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PYLOCK
+echo '✅ A failed restore keeps TLS backups and still cleans up credentials and releases the lock'

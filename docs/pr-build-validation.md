@@ -216,7 +216,7 @@ The workflow requires:
 - the exact `oc whoami --show-server` value for a disposable cluster; and
 - optionally a StorageClass for the MLflow PVC.
 
-For the ODH rollout, also supply the Konflux tests image digest so the evidence
+The protected ODH workflow requires the Konflux tests image digest so the evidence
 records it; the workflow does not execute that image.
 
 The workflow and `validate-openshift.sh` reject a namespace, overlay or
@@ -496,9 +496,11 @@ The script refuses to run unless `kubectl config current-context` is exactly
 contains only that context, because `deploy.py` does not accept a context flag.
 The temporary file is mode `0600`, retains the embedded client credentials
 needed to authenticate to Kind, and is removed on exit.
-It also holds a checkout-scoped lock from before the `params.env` snapshot
-through its restoration, so overlapping local runs cannot persist each other's
-rendered overlay values.
+A kernel-held lock in the worktree's Git directory protects shared TLS files
+from snapshot through cleanup. If restoration fails, validation exits nonzero
+and reports where the private backup was retained. The deploy helper renders
+`params.env` in a temporary overlay; validation does not restore or overwrite
+the checkout's `params.env`.
 
 ## CI Proof Plan
 
