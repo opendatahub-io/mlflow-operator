@@ -276,7 +276,9 @@ run_image() {
   esac
 }
 
-run_operator_integration() (
+# This is the terminal operator subcommand. Keep signal traps on the script
+# process that invokes deploy.py, rather than on a child subshell.
+run_operator_integration() {
   local image="${OPERATOR_IMAGE:?set OPERATOR_IMAGE to the PR-built operator image}"
   local kind_cluster="${KIND_CLUSTER_NAME:?set KIND_CLUSTER_NAME to the Kind cluster name}"
   local namespace="${NAMESPACE:-opendatahub}"
@@ -305,7 +307,7 @@ run_operator_integration() (
     k -n "$namespace" logs deployment/mlflow --tail=100 >&2 2>&1 || true
   }
 
-  # Lock the worktree's TLS assets using the kernel. The subshell keeps FD 9
+  # Lock the worktree's TLS assets using the kernel. The shell keeps FD 9
   # open through cleanup; do not unlink the lock file between runs.
   require_command git
   require_command python3
@@ -345,10 +347,11 @@ PYLOCK
 
   # shellcheck disable=SC2329  # invoked from the EXIT trap
   cleanup() {
-    local status=$? restore_failed=false
+    local status=$? restore_failed=false cleanup_failed=false
+    trap '' HUP INT TERM
     trap - EXIT
     if [ -n "$private_kubeconfig" ]; then
-      rm -f "$private_kubeconfig" || status=1
+      rm -f "$private_kubeconfig" || cleanup_failed=true
     fi
     if [ "$tls_snapshot_ready" = true ]; then
       restore_tls "$backup_dir/tls.crt" "$tls_crt" "$tls_crt_preexisting" || restore_failed=true
@@ -356,9 +359,12 @@ PYLOCK
     fi
     if [ "$restore_failed" = true ]; then
       echo "❌ TLS restoration failed; backups retained in $backup_dir" >&2
-      status=1
+      cleanup_failed=true
     elif [ -n "$backup_dir" ]; then
-      rm -rf "$backup_dir" || status=1
+      rm -rf "$backup_dir" || cleanup_failed=true
+    fi
+    if [ "$status" -eq 0 ] && [ "$cleanup_failed" = true ]; then
+      status=1
     fi
     exec 9>&-
     if [ "$status" -ne 0 ]; then
@@ -367,6 +373,11 @@ PYLOCK
     exit "$status"
   }
   trap cleanup EXIT
+  # Bash handles these after a foreground child exits, so deploy.py cannot
+  # overwrite the restored TLS assets after cleanup.
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   backup_dir="$(mktemp -d)"
   if [ -e "$tls_crt" ]; then
@@ -600,7 +611,9 @@ PY
   assert_nonempty_eq "MLflow ServiceMonitor path" "/metrics" "$(k -n "$namespace" get servicemonitor "$service_monitor_name" -o jsonpath='{.spec.endpoints[0].path}')"
 
   ok "MLflowOperator and MLflow are Ready; both ServiceMonitors exist with lowercase https"
-)
+  # Exit with the function's locals still in scope for the EXIT trap.
+  exit 0
+}
 
 usage() {
   cat <<'EOF'

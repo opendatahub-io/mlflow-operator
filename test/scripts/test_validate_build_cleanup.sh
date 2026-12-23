@@ -56,7 +56,7 @@ cmp "$TMP_DIR/expected-params.env" "$PARAMS_ENV"
 echo "✅ Early validation failure preserves pre-existing Kind TLS files"
 
 mkdir "$TMP_DIR/kind-bin"
-for command in awk chmod grep tail; do
+for command in awk chmod grep seq tail; do
   ln -s "$(command -v "$command")" "$TMP_DIR/bin/$command"
 done
 for command in kustomize envsubst openssl; do
@@ -81,6 +81,18 @@ case "$*" in
   *'get deployment/mlflow-operator-controller-manager'*'MLFLOW_IMAGE'*)
     echo 'sidecar-image-not-the-operand'
     ;;
+  *'get pods -l control-plane=controller-manager'*) echo 'manager-pod' ;;
+  *'get pods -l app=mlflow'*) echo 'mlflow-pod' ;;
+  *'get pod manager-pod'*'.status.phase'*) echo Running ;;
+  *'get pod manager-pod'*'.status.containerStatuses[0].image'*) echo "$OPERATOR_IMAGE" ;;
+  *'get pod mlflow-pod'*'.spec.containers[0].image'*) echo "$MLFLOW_IMAGE" ;;
+  *'restartCount'*) echo 0 ;;
+  *'.conditions['*) echo True ;;
+  *'.metadata.finalizers'*) echo 'mlflow.opendatahub.io/mlflow-operator-protection' ;;
+  *'.spec.endpoints[0].scheme'*|*'.spec.endpoints[0].port'*) echo https ;;
+  *'.spec.endpoints[0].path'*) echo /metrics ;;
+  *'.resources.limits.memory'*) echo 3Gi ;;
+  *'get deployment mlflow'*'.spec.template.spec.containers[0].image'*) echo "$MLFLOW_IMAGE" ;;
 esac
 EOF
 cat > "$TMP_DIR/kind-bin/python3" <<'EOF'
@@ -88,7 +100,7 @@ cat > "$TMP_DIR/kind-bin/python3" <<'EOF'
 set -euo pipefail
 case "$*" in
   '-c import yaml'|'-c import kubernetes') ;;
-  -|'-c import os, sys; os.replace('* ) exec "$REAL_PYTHON" "$@" ;;
+  -|'-c import os, sys; os.replace('*) exec "$REAL_PYTHON" "$@" ;;
   *'/validate_tekton_contracts.py target-env operator')
     printf 'SIM_TARGET_IMAGE=%s\n' "$OPERATOR_IMAGE"
     printf '%s\n' SIM_TARGET_DOCKERFILE=Dockerfile SIM_TARGET_CONTEXT=. \
@@ -110,6 +122,9 @@ with open(sys.argv[1], "rb") as lock:
     else:
         sys.exit("the worktree TLS lock was not held during deployment")
 PYLOCK
+    if [ "${MOCK_DEPLOY_TERM:-0}" = 1 ]; then
+      kill -TERM "$PPID"
+    fi
     printf '%s\n' 'developer params change' > "$PARAMS_ENV"
     printf '%s\n' 'generated certificate' > "$TLS_CRT"
     printf '%s\n' 'generated key' > "$TLS_KEY"
@@ -130,13 +145,8 @@ run_mock_kind() {
     /bin/bash "$ROOT/scripts/validate-build.sh" operator >"$output" 2>&1
 }
 
-status=0
-run_mock_kind "$TMP_DIR/kind-output" || status=$?
-
-if [ "$status" -eq 0 ] || \
-  ! grep -q 'operator configured MLflow image=' "$TMP_DIR/kind-output" || \
-  ! grep -q 'no controller-manager pod found' "$TMP_DIR/kind-output"; then
-  echo 'expected the fake deployment to reach the manager assertions and stop before pod checks' >&2
+ready_message='MLflowOperator and MLflow are Ready; both ServiceMonitors exist with lowercase https'
+if ! run_mock_kind "$TMP_DIR/kind-output" || ! grep -qF "$ready_message" "$TMP_DIR/kind-output"; then
   grep -v synthetic-kind-client-credentials "$TMP_DIR/kind-output" >&2 || true
   exit 1
 fi
@@ -165,7 +175,8 @@ EOF
 chmod +x "$TMP_DIR/failing-bin/cp"
 status=0
 run_mock_kind "$TMP_DIR/restore-output" "$TMP_DIR/failing-bin" || status=$?
-[ "$status" -ne 0 ]
+grep -qF "$ready_message" "$TMP_DIR/restore-output"
+[ "$status" -eq 1 ]
 backup_dir="$(sed -n 's/^.*TLS restoration failed; backups retained in //p' "$TMP_DIR/restore-output")"
 [ -n "$backup_dir" ]
 cmp "$TMP_DIR/expected-tls.crt" "$backup_dir/tls.crt"
@@ -181,3 +192,32 @@ with open(sys.argv[1], "rb") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 PYLOCK
 echo '✅ A failed restore keeps TLS backups and still cleans up credentials and releases the lock'
+
+# The mock sends TERM to the validation shell before writing the generated TLS.
+cp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
+status=0
+MOCK_DEPLOY_TERM=1 run_mock_kind "$TMP_DIR/term-output" || status=$?
+[ "$status" -eq 143 ]
+grep -q 'Kind diagnostics' "$TMP_DIR/term-output"
+cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
+cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
+[ ! -e "$(cat "$TMP_DIR/kubeconfig-path")" ]
+echo '✅ TERM waits for the foreground deploy helper and retains its signal status'
+
+mkdir "$TMP_DIR/interrupt-bin"
+cat > "$TMP_DIR/interrupt-bin/cp" <<'EOF'
+#!/bin/bash
+case "${3:-}" in
+  "$TLS_CRT".restore.*) kill -HUP "$PPID" ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$TMP_DIR/interrupt-bin/cp"
+status=0
+MOCK_DEPLOY_TERM=1 run_mock_kind "$TMP_DIR/interrupt-output" "$TMP_DIR/interrupt-bin" || status=$?
+[ "$status" -eq 143 ]
+grep -q 'Kind diagnostics' "$TMP_DIR/interrupt-output"
+cmp "$TMP_DIR/expected-tls.crt" "$TLS_CRT"
+cmp "$TMP_DIR/expected-tls.key" "$TLS_KEY"
+[ ! -e "$(cat "$TMP_DIR/kubeconfig-path")" ]
+echo '✅ A repeated signal during TLS restoration cannot interrupt cleanup'
