@@ -55,7 +55,13 @@ spec:
         - name: RESOURCE_NAME_PREFIX
           # Must match namePrefix in config/base/kustomization.yaml
           value: mlflow-operator-
-        ports: []
+        ports:
+        - name: health
+          containerPort: 8081
+          protocol: TCP
+        - name: metrics
+          containerPort: 8443
+          protocol: TCP
         securityContext:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
