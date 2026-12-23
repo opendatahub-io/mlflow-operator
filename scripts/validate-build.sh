@@ -425,9 +425,10 @@ run_operator_integration() (
   # deploy.py calls kubectl without --context. Give it a private kubeconfig
   # that contains only the selected context so a concurrent change to the
   # shared current-context cannot redirect its writes to another cluster.
+  # Keep the embedded Kind client credentials unredacted in that file only.
   private_kubeconfig="$(mktemp)"
   chmod 600 "$private_kubeconfig"
-  kubectl config view --minify --flatten --context "$context" > "$private_kubeconfig" || \
+  kubectl config view --minify --flatten --raw --context "$context" > "$private_kubeconfig" || \
     die "could not build a private kubeconfig for context '$context'"
 
   echo "=== Installing Kind prerequisites for the MLflowOperator module path ==="
@@ -491,7 +492,7 @@ EOF
     ENABLE_MLFLOW_OPERATOR_MODULE_CONTROLLER=true \
     APPLICATIONS_NAMESPACE="$namespace"
   k -n "$namespace" rollout status "deployment/$controller_deployment" --timeout=300s
-  value="$(k -n "$namespace" get "deployment/$controller_deployment" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MLFLOW_IMAGE")].value}' 2>/dev/null || true)"
+  value="$(k -n "$namespace" get "deployment/$controller_deployment" -o jsonpath='{.spec.template.spec.containers[?(@.name=="manager")].env[?(@.name=="MLFLOW_IMAGE")].value}' 2>/dev/null || true)"
   assert_nonempty_eq "operator configured MLflow image" "$mlflow_image" "$value"
 
   operator_pod="$(k -n "$namespace" get pods -l control-plane=controller-manager --sort-by=.metadata.creationTimestamp -o custom-columns=NAME:.metadata.name --no-headers | awk 'NF {name=$1} END {print name}')"
@@ -633,9 +634,8 @@ Commands:
   hermetic               Populate an isolated module cache, then build root and api with GOPROXY=off
   image <operator|tests> Build the Konflux target and run its runtime smoke test
   operator               Deploy the PR image to Kind and assert MLflowOperator/MLflow + ServiceMonitors
-  assert-image EXPECTED ACTUAL
-                         Fail unless both values are non-empty and equal (used by the Kind phase)
-  targets                Print resolved Konflux PR targets as JSON
+  targets [--source-sha SHA]
+                         Print Konflux PR targets as JSON; optionally expand output-image tags
 EOF
 }
 
@@ -648,10 +648,7 @@ main() {
     hermetic) run_hermetic ;;
     image) run_image "${1:-}" ;;
     operator) run_operator_integration ;;
-    targets) python3 "$HELPER" targets ;;
-    assert-image)
-      assert_nonempty_eq "rendered image" "${1:-}" "${2:-}"
-      ;;
+    targets) python3 "$HELPER" targets "$@" ;;
     help|-h|--help|'') usage ;;
     *) usage >&2; die "unknown command: $command" ;;
   esac

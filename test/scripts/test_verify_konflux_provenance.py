@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -105,7 +108,7 @@ class StatementTest(unittest.TestCase):
         )
 
     def _select(self, envelopes: list[dict]) -> tuple[dict, dict]:
-        return MODULE.select_verified_envelope(
+        return MODULE.select_matching_envelope(
             envelopes,
             TARGET,
             IMAGE_DIGEST,
@@ -114,6 +117,7 @@ class StatementTest(unittest.TestCase):
             REPOSITORY,
             "main",
             290,
+            signature_verified=True,
         )
 
     def test_matching_statement_passes(self):
@@ -189,7 +193,7 @@ class StatementTest(unittest.TestCase):
             raise MODULE.ProvenanceError("mismatch")
 
         with self.assertRaises(MODULE.ProvenanceError):
-            MODULE.retry(operation, wait_seconds=1800, poll_seconds=1, label="test")
+            MODULE.retry(operation, deadline=MODULE.time.monotonic() + 1800, poll_seconds=1, label="test")
 
         self.assertEqual(calls, 1)
 
@@ -205,7 +209,7 @@ class StatementTest(unittest.TestCase):
 
         with mock.patch.object(MODULE.time, "sleep"):
             result = MODULE.retry(
-                operation, wait_seconds=10, poll_seconds=1, label="test"
+                operation, deadline=MODULE.time.monotonic() + 10, poll_seconds=1, label="test"
             )
 
         self.assertEqual(result, {"ready": True})
@@ -225,8 +229,11 @@ class StatementTest(unittest.TestCase):
             ),
             mock.patch.object(MODULE.time, "sleep") as sleep,
         ):
-            with self.assertRaises(MODULE.ProvenanceNotReady):
-                MODULE.retry(operation, wait_seconds=10, poll_seconds=30, label="test")
+            with self.assertRaisesRegex(
+                MODULE.ProvenanceNotReady,
+                "test: publish wait budget exhausted: not published yet",
+            ):
+                MODULE.retry(operation, deadline=10, poll_seconds=30, label="test")
 
         self.assertEqual(calls, 1)
         sleep.assert_called_once_with(10)
@@ -244,10 +251,65 @@ class StatementTest(unittest.TestCase):
             mock.patch.object(MODULE.time, "sleep") as sleep,
         ):
             with self.assertRaises(MODULE.ProvenanceNotReady):
-                MODULE.retry(operation, wait_seconds=0, poll_seconds=30, label="test")
+                MODULE.retry(operation, deadline=None, poll_seconds=30, label="test")
 
         self.assertEqual(calls, 1)
         sleep.assert_not_called()
+
+    def test_all_roles_share_one_publish_deadline(self):
+        with (
+            mock.patch.object(MODULE, "parse_args", return_value=mock.Mock(
+                source_sha=SOURCE_SHA, source_repository=SOURCE_REPOSITORY,
+                repository=REPOSITORY, base_ref="main", pull_request=290,
+                all=True, wait_seconds=10, poll_seconds=1, cosign_public_key=None,
+            )),
+            mock.patch.object(MODULE.contracts, "resolve_targets", return_value={
+                "operator": TARGET, "tests": TARGET,
+            }) as resolve_targets,
+            mock.patch.object(MODULE.time, "monotonic", side_effect=[0, 0, 10]),
+            mock.patch.object(MODULE, "verify_role", return_value={}) as verify,
+            redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(MODULE.main(), 1)
+
+        verify.assert_called_once()
+        resolve_targets.assert_called_once_with(base_ref="main")
+        self.assertEqual(verify.call_args.args[0], "operator")
+        self.assertEqual(verify.call_args.kwargs["deadline"], 10)
+        self.assertIn("tests: publish wait budget exhausted", stderr.getvalue())
+
+    def test_all_roles_fail_before_registry_calls_when_base_branch_is_uncovered(self):
+        args = mock.Mock(all=True, source_sha=SOURCE_SHA, base_ref="release-1",
+                         wait_seconds=10, poll_seconds=1, cosign_public_key=None)
+        with (
+            mock.patch.object(MODULE, "parse_args", return_value=args),
+            mock.patch.object(MODULE.contracts, "resolve_targets", side_effect=SystemExit(1)) as resolve,
+            mock.patch.object(MODULE, "verify_role") as verify,
+        ):
+            self.assertEqual(MODULE.main(), 1)
+
+        resolve.assert_called_once_with(base_ref="release-1")
+        verify.assert_not_called()
+
+    def test_single_role_does_not_require_coverage_for_unselected_targets(self):
+        args = mock.Mock(all=False, role="operator", source_sha=SOURCE_SHA,
+                         source_repository=SOURCE_REPOSITORY, repository=REPOSITORY,
+                         base_ref="release-1", wait_seconds=0, poll_seconds=1,
+                         cosign_public_key=None, output=None, pull_request=290)
+        with (
+            mock.patch.object(MODULE, "parse_args", return_value=args),
+            mock.patch.object(MODULE.contracts, "resolve_targets", return_value={
+                "operator": TARGET, "tests": TARGET,
+            }) as resolve,
+            mock.patch.object(MODULE, "verify_role", return_value={}) as verify,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(MODULE.main(), 0)
+
+        resolve.assert_called_once_with(base_ref=None)
+        verify.assert_called_once()
+        self.assertEqual(verify.call_args.args[0], "operator")
+        self.assertEqual(verify.call_args.args[5], "release-1")
 
     def test_decoded_dsse_statement(self):
         self.assertEqual(
@@ -299,6 +361,17 @@ class StatementTest(unittest.TestCase):
 
         run.assert_called_once()
 
+    @mock.patch.object(MODULE.subprocess, "run")
+    def test_command_timeout_is_capped_by_the_remaining_publish_budget(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        with mock.patch.object(MODULE.time, "monotonic", side_effect=[9, 10]):
+            MODULE.run_command(["skopeo", "inspect"], deadline=10)
+            with self.assertRaisesRegex(MODULE.ProvenanceNotReady, "no time left"):
+                MODULE.run_command(["skopeo", "inspect"], deadline=10)
+
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["timeout"], 1)
+
     def test_verified_cosign_envelope_supplies_provenance_claims(self):
         selected, result = self._select([envelope()])
 
@@ -331,7 +404,7 @@ class StatementTest(unittest.TestCase):
         self.assertTrue(run_command.call_args.kwargs["not_ready"])
 
     @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
-    @mock.patch.object(MODULE, "fetch_attestation")
+    @mock.patch.object(MODULE, "fetch_attestations")
     @mock.patch.object(MODULE, "ensure_attestation_published")
     @mock.patch.object(
         MODULE, "verify_with_cosign", return_value=[envelope()]
@@ -340,7 +413,7 @@ class StatementTest(unittest.TestCase):
         self,
         verify_with_cosign,
         ensure_attestation_published,
-        fetch_attestation,
+        fetch_attestations,
         resolve_tag_digest,
     ):
         result = MODULE.verify_role(
@@ -358,18 +431,18 @@ class StatementTest(unittest.TestCase):
 
         verify_with_cosign.assert_called_once()
         ensure_attestation_published.assert_called_once_with(
-            IMAGE_REPOSITORY, IMAGE_DIGEST, "/tmp/skopeo"
+            IMAGE_REPOSITORY, IMAGE_DIGEST, "/tmp/skopeo", deadline=None
         )
-        fetch_attestation.assert_not_called()
+        fetch_attestations.assert_not_called()
         resolve_tag_digest.assert_called_once()
         self.assertTrue(result["signatureCryptographicallyVerified"])
         self.assertTrue(result["provenanceClaimsVerified"])
         self.assertEqual(result["verificationSource"], "cosign-verified-payload")
 
     @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
-    @mock.patch.object(MODULE, "fetch_attestation", return_value=envelope())
+    @mock.patch.object(MODULE, "fetch_attestations", return_value=[envelope()])
     def test_verify_role_marks_registry_only_claims_unverified(
-        self, fetch_attestation, resolve_tag_digest
+        self, fetch_attestations, resolve_tag_digest
     ):
         result = MODULE.verify_role(
             "operator",
@@ -384,7 +457,7 @@ class StatementTest(unittest.TestCase):
             None,
         )
 
-        fetch_attestation.assert_called_once()
+        fetch_attestations.assert_called_once()
         resolve_tag_digest.assert_called_once()
         self.assertFalse(result["signatureCryptographicallyVerified"])
         self.assertFalse(result["provenanceClaimsVerified"])
@@ -393,9 +466,9 @@ class StatementTest(unittest.TestCase):
         )
 
     @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
-    @mock.patch.object(MODULE, "fetch_attestation", return_value=envelope())
+    @mock.patch.object(MODULE, "fetch_attestations", return_value=[envelope()])
     def test_verify_role_without_commit_tag_resolves_the_output_image(
-        self, fetch_attestation, resolve_tag_digest
+        self, fetch_attestations, resolve_tag_digest
     ):
         target = dict(TARGET)
         target["commitTag"] = None
@@ -413,13 +486,39 @@ class StatementTest(unittest.TestCase):
             None,
         )
 
-        resolve_tag_digest.assert_called_once_with(TARGET["image"], "/tmp/skopeo")
-        fetch_attestation.assert_called_once()
+        resolve_tag_digest.assert_called_once_with(TARGET["image"], "/tmp/skopeo", deadline=None)
+        fetch_attestations.assert_called_once()
 
     @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
-    @mock.patch.object(MODULE, "fetch_attestation")
+    @mock.patch.object(MODULE, "fetch_attestations")
+    def test_revision_tag_expands_for_lookup_and_attested_output_comparison(
+        self, fetch_attestations, resolve_tag_digest
+    ):
+        template = f"{IMAGE_REPOSITORY}:pr-{{{{revision}}}}"
+        expanded = f"{IMAGE_REPOSITORY}:pr-{SOURCE_SHA}"
+        target = dict(TARGET, image=template, commitTag=None)
+        document = statement()
+        params = document["predicate"]["invocation"]["parameters"]
+
+        def verify():
+            fetch_attestations.return_value = [envelope(document)]
+            return MODULE.verify_role(
+                "operator", target, SOURCE_SHA, SOURCE_REPOSITORY, REPOSITORY,
+                "main", 290, "/tmp/skopeo", None, None,
+            )
+
+        params["output-image"] = expanded
+        self.assertEqual(verify()["outputImage"], expanded)
+        resolve_tag_digest.assert_called_once_with(expanded, "/tmp/skopeo", deadline=None)
+
+        params["output-image"] = template
+        with self.assertRaisesRegex(MODULE.ProvenanceError, "output-image mismatch"):
+            verify()
+
+    @mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST)
+    @mock.patch.object(MODULE, "fetch_attestations")
     def test_verify_role_without_commit_tag_waits_for_a_stale_output_image(
-        self, fetch_attestation, resolve_tag_digest
+        self, fetch_attestations, resolve_tag_digest
     ):
         target = dict(TARGET)
         target["commitTag"] = None
@@ -432,7 +531,7 @@ class StatementTest(unittest.TestCase):
         old["predicate"]["invocation"]["parameters"]["additional-tags"] = [
             f"odh-pr-{old_sha}"
         ]
-        fetch_attestation.return_value = envelope(old)
+        fetch_attestations.return_value = [envelope(old)]
 
         with self.assertRaisesRegex(
             MODULE.ProvenanceNotReady, "still resolves to attested revision"
@@ -482,8 +581,58 @@ class StatementTest(unittest.TestCase):
             )
 
         ensure_attestation_published.assert_called_once_with(
-            IMAGE_REPOSITORY, IMAGE_DIGEST, "/tmp/skopeo"
+            IMAGE_REPOSITORY, IMAGE_DIGEST, "/tmp/skopeo", deadline=None
         )
+
+
+class RegistryAttestationTest(unittest.TestCase):
+    def verify(self, *envelopes: dict, mismatch_last_blob: bool = False) -> dict:
+        def copy_attestation(arguments, **kwargs):
+            directory = Path(arguments[-1].removeprefix("dir:"))
+            layers = []
+            for index, item in enumerate(envelopes):
+                blob = json.dumps(item).encode()
+                digest = hashlib.sha256(blob).hexdigest()
+                layers.append({"mediaType": MODULE.DSSE_MEDIA_TYPE, "digest": f"sha256:{digest}"})
+                if mismatch_last_blob and index == len(envelopes) - 1:
+                    blob += b" "
+                (directory / digest).write_bytes(blob)
+            (directory / "manifest.json").write_text(json.dumps({"layers": layers}))
+            return b""
+
+        with (
+            mock.patch.object(MODULE, "run_command", side_effect=copy_attestation),
+            mock.patch.object(MODULE, "resolve_tag_digest", return_value=IMAGE_DIGEST),
+        ):
+            return MODULE.verify_role(
+                "operator", TARGET, SOURCE_SHA, SOURCE_REPOSITORY, REPOSITORY,
+                "main", 290, "/tmp/skopeo", None, None,
+            )
+
+    def test_multiple_digest_checked_layers_select_the_matching_statement(self):
+        auxiliary = statement()
+        del auxiliary["predicate"]["invocation"]["environment"]
+        matching = envelope()
+        matching["signatures"][0]["keyid"] = "matching"
+
+        result = self.verify(envelope(auxiliary), matching)
+
+        self.assertEqual(result["attestationKeyIds"], ["matching"])
+        self.assertEqual(result["image"], f"{IMAGE_REPOSITORY}@{IMAGE_DIGEST}")
+        self.assertFalse(result["signatureCryptographicallyVerified"])
+        self.assertFalse(result["provenanceClaimsVerified"])
+        self.assertEqual(result["verificationSource"], "registry-attestation-unverified")
+
+    def test_bad_later_layer_digest_fails_even_if_first_statement_matches(self):
+        auxiliary = statement()
+        del auxiliary["predicate"]["invocation"]["environment"]
+        with self.assertRaisesRegex(MODULE.ProvenanceError, "DSSE layer digest mismatch"):
+            self.verify(envelope(), envelope(auxiliary), mismatch_last_blob=True)
+
+    def test_bad_later_envelope_fails_even_if_first_statement_matches(self):
+        malformed = dict(envelope(), signatures=[])
+        with self.assertRaisesRegex(MODULE.ProvenanceError, "attestation has no signatures"):
+            self.verify(envelope(), malformed)
 
 
 if __name__ == "__main__":

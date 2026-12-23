@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Verify that Konflux published the image built from the checked-out SHA.
 
-The immutable ``odh-pr-<sha>`` tag is resolved to an OCI manifest digest. The
-registry attestation for that digest is then checked against the PipelineRun
-contract and the pull-request source revision. Images are always consumed by
-digest; the mutable ``odh-pr`` tag is never trusted.
+The PipelineRun's commit-addressed tag, or its output image when no additional
+tag is declared, is resolved to an OCI manifest digest. The registry attestation
+for that digest is checked against the PipelineRun contract and pull-request
+source revision. Images are always consumed by digest, not trusted by tag alone.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_tekton_contracts as contracts
 
 
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = contracts.SOURCE_SHA_PATTERN
 DSSE_MEDIA_TYPE = "application/vnd.dsse.envelope.v1+json"
 SLSA_PROVENANCE_TYPES = {
     "https://slsa.dev/provenance/v0.2",
@@ -59,19 +59,24 @@ def normalize_repository_url(value: str) -> str:
     return normalized
 
 
-def run_command(arguments: list[str], *, not_ready: bool = False) -> bytes:
+def run_command(
+    arguments: list[str], *, not_ready: bool = False, deadline: float | None = None
+) -> bytes:
+    timeout = 300 if deadline is None else min(300, deadline - time.monotonic())
+    if timeout <= 0:
+        fail_not_ready(f"no time left to run {arguments[0]}")
     try:
         completed = subprocess.run(
             arguments,
             check=False,
             capture_output=True,
-            timeout=300,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
         fail(f"required command is not installed: {arguments[0]}")
     except subprocess.TimeoutExpired as exc:
         fail_not_ready(
-            f"command timed out after {exc.timeout}s: {' '.join(arguments)}"
+            f"command timed out after {exc.timeout:g}s: {' '.join(arguments)}"
         )
     if completed.returncode != 0:
         stderr = completed.stderr.decode("utf-8", errors="replace").strip()
@@ -85,10 +90,13 @@ def run_command(arguments: list[str], *, not_ready: bool = False) -> bytes:
     return completed.stdout
 
 
-def resolve_tag_digest(image_reference: str, skopeo: str) -> str:
+def resolve_tag_digest(
+    image_reference: str, skopeo: str, *, deadline: float | None = None
+) -> str:
     raw_manifest = run_command(
         [skopeo, "inspect", "--raw", f"docker://{image_reference}"],
         not_ready=True,
+        deadline=deadline,
     )
     try:
         manifest = json.loads(raw_manifest)
@@ -99,9 +107,9 @@ def resolve_tag_digest(image_reference: str, skopeo: str) -> str:
     return f"sha256:{hashlib.sha256(raw_manifest).hexdigest()}"
 
 
-def fetch_attestation(
-    image_repository: str, image_digest: str, skopeo: str
-) -> dict[str, Any]:
+def fetch_attestations(
+    image_repository: str, image_digest: str, skopeo: str, *, deadline: float | None = None
+) -> list[dict[str, Any]]:
     attestation_reference = attestation_tag(image_repository, image_digest)
     with tempfile.TemporaryDirectory(prefix="konflux-attestation-") as temp_dir:
         run_command(
@@ -114,6 +122,7 @@ def fetch_attestation(
                 f"dir:{temp_dir}",
             ],
             not_ready=True,
+            deadline=deadline,
         )
         manifest_path = Path(temp_dir, "manifest.json")
         if not manifest_path.is_file():
@@ -122,38 +131,39 @@ def fetch_attestation(
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             fail(f"{attestation_reference}: invalid attestation manifest: {exc}")
-        layers = manifest.get("layers") or []
+        layers = require_mapping(manifest, "manifest").get("layers")
+        if not isinstance(layers, list):
+            fail(f"{attestation_reference}: expected an attestation manifest layer list")
         envelope_layers = [
             layer
             for layer in layers
             if isinstance(layer, dict) and layer.get("mediaType") == DSSE_MEDIA_TYPE
         ]
-        if len(envelope_layers) != 1:
-            fail(
-                f"{attestation_reference}: expected exactly one DSSE envelope layer, "
-                f"found {len(envelope_layers)}"
-            )
-        layer = envelope_layers[0]
-        layer_digest = str(layer.get("digest", ""))
-        if not layer_digest.startswith("sha256:"):
-            fail(f"{attestation_reference}: DSSE layer has no sha256 digest")
-        blob_path = Path(temp_dir, layer_digest.removeprefix("sha256:"))
-        if not blob_path.is_file():
-            fail(f"{attestation_reference}: DSSE layer blob is missing")
-        blob = blob_path.read_bytes()
-        actual_digest = f"sha256:{hashlib.sha256(blob).hexdigest()}"
-        if actual_digest != layer_digest:
-            fail(
-                f"{attestation_reference}: DSSE layer digest mismatch: "
-                f"expected {layer_digest}, got {actual_digest}"
-            )
-        try:
-            envelope = json.loads(blob)
-        except json.JSONDecodeError as exc:
-            fail(f"{attestation_reference}: invalid DSSE envelope: {exc}")
-    if not isinstance(envelope, dict):
-        fail(f"{attestation_reference}: DSSE envelope is not a JSON object")
-    return envelope
+        if not envelope_layers:
+            fail(f"{attestation_reference}: no DSSE envelope layers found")
+        envelopes: list[dict[str, Any]] = []
+        for layer in envelope_layers:
+            layer_digest = str(layer.get("digest", ""))
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", layer_digest):
+                fail(f"{attestation_reference}: DSSE layer has no valid sha256 digest")
+            blob_path = Path(temp_dir, layer_digest.removeprefix("sha256:"))
+            if not blob_path.is_file():
+                fail(f"{attestation_reference}: DSSE layer blob is missing")
+            blob = blob_path.read_bytes()
+            actual_digest = f"sha256:{hashlib.sha256(blob).hexdigest()}"
+            if actual_digest != layer_digest:
+                fail(
+                    f"{attestation_reference}: DSSE layer digest mismatch: "
+                    f"expected {layer_digest}, got {actual_digest}"
+                )
+            try:
+                envelope = json.loads(blob)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                fail(f"{attestation_reference}: invalid DSSE envelope: {exc}")
+            if not isinstance(envelope, dict):
+                fail(f"{attestation_reference}: DSSE envelope is not a JSON object")
+            envelopes.append(envelope)
+        return envelopes
 
 
 def attestation_tag(image_repository: str, image_digest: str) -> str:
@@ -169,12 +179,13 @@ def optional_attested_commit_sha(statement: dict[str, Any]) -> str:
 
 
 def ensure_attestation_published(
-    image_repository: str, image_digest: str, skopeo: str
+    image_repository: str, image_digest: str, skopeo: str, *, deadline: float | None = None
 ) -> None:
     reference = attestation_tag(image_repository, image_digest)
     run_command(
         [skopeo, "inspect", "--raw", f"docker://{reference}"],
         not_ready=True,
+        deadline=deadline,
     )
 
 
@@ -228,7 +239,7 @@ def decode_statement(envelope: dict[str, Any]) -> dict[str, Any]:
         fail(f"attestation payload is not valid base64: {exc}")
     try:
         statement = json.loads(statement_bytes)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         fail(f"attestation payload is not valid JSON: {exc}")
     if not isinstance(statement, dict):
         fail("attestation payload is not a JSON object")
@@ -379,7 +390,11 @@ def validate_statement(
         normalized_source_repository,
         normalize_repository_url(str(params.get("git-url", ""))),
     )
-    assert_equal("output-image", target["image"], params.get("output-image"))
+    assert_equal(
+        "output-image",
+        contracts.expand_output_image(target["image"], source_sha),
+        params.get("output-image"),
+    )
     assert_equal("dockerfile", target["declaredDockerfile"], params.get("dockerfile"))
     assert_equal("path-context", target["declaredContext"], params.get("path-context"))
     assert_equal("hermetic", target["hermetic"], str(params.get("hermetic", "false")))
@@ -430,7 +445,7 @@ def validate_statement(
     }
 
 
-def select_verified_envelope(
+def select_matching_envelope(
     envelopes: list[dict[str, Any]],
     target: dict[str, Any],
     image_digest: str,
@@ -439,11 +454,28 @@ def select_verified_envelope(
     repository: str,
     base_ref: str,
     pull_request: int | None,
+    *,
+    signature_verified: bool,
+    mutable_reference: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     failures: list[str] = []
+    decoded: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for envelope in envelopes:
         try:
             statement = decode_statement(envelope)
+        except ProvenanceError as exc:
+            if not signature_verified:
+                raise
+            failures.append(str(exc))
+        else:
+            decoded.append((envelope, statement))
+    if mutable_reference is not None:
+        reject_stale_mutable_tag(
+            mutable_reference, [statement for _, statement in decoded], source_sha
+        )
+
+    for envelope, statement in decoded:
+        try:
             verified = validate_statement(
                 statement,
                 target,
@@ -458,9 +490,9 @@ def select_verified_envelope(
             failures.append(str(exc))
             continue
         return envelope, verified
+    source = "cosign-verified attestation" if signature_verified else "registry attestation"
     fail(
-        "no cosign-verified attestation matched the expected build: "
-        + "; ".join(failures)
+        f"no {source} matched the expected build: " + "; ".join(failures)
     )
 
 
@@ -468,6 +500,8 @@ def verify_with_cosign(
     image_reference: str,
     public_key: str,
     cosign: str,
+    *,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     output = run_command(
         [
@@ -485,7 +519,8 @@ def verify_with_cosign(
             # Konflux publishes the legacy DSSE layer under the .att tag.
             "--new-bundle-format=false",
             image_reference,
-        ]
+        ],
+        deadline=deadline,
     )
     return decode_verified_envelopes(output)
 
@@ -501,60 +536,43 @@ def verify_role(
     skopeo: str,
     cosign: str | None,
     cosign_public_key: str | None,
+    *,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     commit_tag = target.get("commitTag")
     if commit_tag:
         tag = str(commit_tag).replace("{{revision}}", source_sha)
         image_reference = f"{target['imageRepository']}:{tag}"
     else:
-        image_reference = str(target["image"])
-    digest = resolve_tag_digest(image_reference, skopeo)
+        image_reference = contracts.expand_output_image(target["image"], source_sha)
+    digest = resolve_tag_digest(image_reference, skopeo, deadline=deadline)
     image_by_digest = f"{target['imageRepository']}@{digest}"
     signature_verified = bool(cosign_public_key)
     if signature_verified:
         if not cosign:
             fail("--cosign-public-key requires a cosign executable")
-        ensure_attestation_published(str(target["imageRepository"]), digest, skopeo)
-        envelopes = verify_with_cosign(
-            image_by_digest, cosign_public_key, cosign
+        ensure_attestation_published(
+            str(target["imageRepository"]), digest, skopeo, deadline=deadline
         )
-        if commit_tag is None:
-            statements: list[dict[str, Any]] = []
-            for item in envelopes:
-                try:
-                    statements.append(decode_statement(item))
-                except ProvenanceError:
-                    continue
-            reject_stale_mutable_tag(
-                image_reference,
-                statements,
-                source_sha,
-            )
-        envelope, verified = select_verified_envelope(
-            envelopes,
-            target,
-            digest,
-            source_sha,
-            source_repository,
-            repository,
-            base_ref,
-            pull_request,
+        envelopes = verify_with_cosign(
+            image_by_digest, cosign_public_key, cosign, deadline=deadline
         )
     else:
-        envelope = fetch_attestation(str(target["imageRepository"]), digest, skopeo)
-        statement = decode_statement(envelope)
-        if commit_tag is None:
-            reject_stale_mutable_tag(image_reference, [statement], source_sha)
-        verified = validate_statement(
-            statement,
-            target,
-            digest,
-            source_sha,
-            source_repository,
-            repository,
-            base_ref,
-            pull_request,
+        envelopes = fetch_attestations(
+            str(target["imageRepository"]), digest, skopeo, deadline=deadline
         )
+    envelope, verified = select_matching_envelope(
+        envelopes,
+        target,
+        digest,
+        source_sha,
+        source_repository,
+        repository,
+        base_ref,
+        pull_request,
+        signature_verified=signature_verified,
+        mutable_reference=image_reference if commit_tag is None else None,
+    )
 
     result = {
         "role": role,
@@ -592,20 +610,28 @@ def verify_role(
 
 def retry(
     operation: Callable[[], dict[str, Any]],
-    wait_seconds: int,
+    deadline: float | None,
     poll_seconds: int,
     label: str,
 ) -> dict[str, Any]:
-    deadline = time.monotonic() + wait_seconds
     attempt = 0
+    last_error: ProvenanceNotReady | None = None
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            detail = f": {last_error}" if last_error else " before verification could start"
+            raise ProvenanceNotReady(
+                f"{label}: publish wait budget exhausted{detail}"
+            ) from last_error
         attempt += 1
         try:
             return operation()
         except ProvenanceNotReady as exc:
+            if deadline is None:
+                raise
+            last_error = exc
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise
+                continue
             delay = min(poll_seconds, remaining)
             print(
                 f"   … {label} not ready (attempt {attempt}): {exc}; retrying in "
@@ -613,8 +639,6 @@ def retry(
                 file=sys.stderr,
             )
             time.sleep(delay)
-            if time.monotonic() >= deadline:
-                raise
 
 
 def parse_args() -> argparse.Namespace:
@@ -625,9 +649,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--source-repository", required=True)
     parser.add_argument("--repository", required=True)
-    parser.add_argument("--base-ref")
+    parser.add_argument(
+        "--base-ref", help="expected PR base branch; --all also requires trigger coverage"
+    )
     parser.add_argument("--pull-request", type=int)
-    parser.add_argument("--wait-seconds", type=int, default=0)
+    parser.add_argument(
+        "--wait-seconds", type=int, default=0,
+        help="shared publish/retry budget across roles; 0 runs each role once",
+    )
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--skopeo", default="skopeo")
@@ -650,10 +679,12 @@ def main() -> int:
         return 1
 
     try:
-        targets = contracts.resolve_targets()
         base_ref = args.base_ref or os.environ.get("GITHUB_BASE_REF") or "main"
+        # A role-specific inspection must not depend on another role's trigger.
+        targets = contracts.resolve_targets(base_ref=base_ref if args.all else None)
         roles = sorted(targets) if args.all else [args.role]
         results: dict[str, Any] = {}
+        deadline = time.monotonic() + args.wait_seconds if args.wait_seconds else None
         for role in roles:
             target = targets[role]
             results[role] = retry(
@@ -668,8 +699,9 @@ def main() -> int:
                     args.skopeo,
                     args.cosign,
                     args.cosign_public_key,
+                    deadline=deadline,
                 ),
-                args.wait_seconds,
+                deadline,
                 args.poll_seconds,
                 role,
             )

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -556,6 +557,47 @@ class TektonSourceContractTest(unittest.TestCase):
             "quay.io/rhoai/pull-request-pipelines:mlflow-tests-{{revision}}",
         )
 
+    def test_runtime_targets_expand_output_image_tag_at_the_source_sha(self):
+        _, tests = self._pipeline_paths()
+        template = "quay.io/opendatahub/mlflow-tests:pr-{{revision}}"
+        self._replace_param(tests, "output-image", template)
+        sha = "a" * 40
+        expected = f"quay.io/opendatahub/mlflow-tests:pr-{sha}"
+
+        with (
+            mock.patch.object(sys, "argv", [str(SCRIPT), "targets", "--source-sha", sha]),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            MODULE.main()
+        target = yaml.safe_load(output.getvalue())["tests"]
+        self.assertEqual(target["image"], expected)
+        self.assertEqual(target["imageRepository"], "quay.io/opendatahub/mlflow-tests")
+
+        with (
+            mock.patch.object(MODULE.subprocess, "check_output", return_value=sha + "\n") as git,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            MODULE.emit_target_env("tests")
+        git.assert_called_once_with(["git", "rev-parse", "--verify", "HEAD"], cwd=self.root, text=True)
+        self.assertIn(f"SIM_TARGET_IMAGE={expected}\n", output.getvalue())
+        self.assertEqual(MODULE.resolve_targets()["tests"]["image"], template)
+
+    def test_revision_template_cannot_change_the_output_image_repository(self):
+        _, tests = self._pipeline_paths()
+        self._replace_param(tests, "output-image", "quay.io/opendatahub/mlflow-tests-{{revision}}:pr")
+        self._assert_rejected()
+
+    def test_dockerfile_may_be_ignored_unless_copied_into_the_image(self):
+        (self.root / ".dockerignore").write_text("Dockerfile\n")
+        targets = MODULE.resolve_targets()
+        with redirect_stdout(io.StringIO()):
+            MODULE.assert_dockerignore_contract(targets)
+
+        (self.root / "Dockerfile").write_text('FROM scratch\nCOPY ["Dockerfile", "/recipe"]\n')
+        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+            MODULE.assert_dockerignore_contract(targets)
+        self.assertIn("Dockerfile (excluded by 'Dockerfile')", error.getvalue())
+
     def test_hermetic_pipeline_runs_are_accepted(self):
         for path in self._pipeline_paths():
             document = yaml.safe_load(path.read_text())
@@ -658,6 +700,7 @@ class WorkflowSourceContractTest(unittest.TestCase):
         step = next(step for step in job["steps"] if step.get("id") == "targets")
         self.assertEqual(step["env"]["BASE_REF"], "${{ github.base_ref }}")
         self.assertIn('args+=(--base-ref "$BASE_REF")', step["run"])
+        self.assertIn('args=(--source-sha "$CHECKOUT_REF")', step["run"])
         self.assertIn('has("operator") and has("tests")', step["run"])
         self.assertIn("resolve-targets", self.workflow["jobs"]["konflux-provenance"]["needs"])
 
@@ -676,6 +719,10 @@ class WorkflowSourceContractTest(unittest.TestCase):
         self.assertNotIn("PR_LABELS", self.workflow_text)
 
     def test_every_checkout_uses_the_expected_source_revision(self):
+        self.assertEqual(
+            self.workflow["env"]["CHECKOUT_REF"],
+            "${{ github.event.pull_request.head.sha || github.sha }}",
+        )
         candidate_checkouts = 0
         trusted_checkouts = 0
         for job in self.workflow["jobs"].values():

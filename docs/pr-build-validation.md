@@ -24,6 +24,9 @@ checks hardcode the Dockerfile or context. A role is derived from the
 workflow requires both roles, and on a pull request both PipelineRuns must
 cover the PR's base branch. If only one covers the branch, target resolution
 fails before provenance waits for an image Konflux cannot publish.
+Revision templates in `output-image` tags expand from the checked-out commit
+for the image build, artifact handoff, and Kind deployment. They cannot change
+the image repository.
 
 | Target | PipelineRun | Image | Dockerfile | Context | Hermetic | Platforms |
 |---|---|---|---|---|---|---|
@@ -75,7 +78,9 @@ The helper checks:
   only narrow a conjunction and are tolerated. A missing `target_branch` covers
   any branch and a missing `target_url` defaults to the PipelineRun repository
   annotation. Branch coverage evaluates those constraints against the base ref
-  instead of comparing a single literal.
+  instead of comparing a single literal. Review newly added unmodeled conjuncts
+  against the actual Konflux trigger: static branch coverage can report a match
+  even when a conjunct prevents Konflux from publishing an image.
 - A pull request whose base branch is not built by the base branch's discovered
   PR PipelineRuns skips validation instead of waiting for images that Konflux
   will never publish. That skip decision comes from the trusted base branch,
@@ -93,7 +98,8 @@ The helper checks:
 - The effective ignore file for each target (`<Dockerfile>.dockerignore` when
   present, otherwise `.dockerignore` from that target's resolved context) is
   evaluated in order with Docker's last-match-wins and negation semantics
-  against the local COPY inputs and required build files.
+  against the local COPY inputs and required build files. The Dockerfile may be
+  ignored unless a `COPY` or `ADD` instruction uses it as a source.
 - The operator final image copies `/workspace/manager` to `/manager` and
   `/workspace/charts/mlflow` to `charts/mlflow`, runs as UID 1001, and selects
   the effective FIPS branch (`CGO_ENABLED=1`, `GOEXPERIMENT` and `-tags
@@ -140,19 +146,20 @@ gap:
 
 1. Resolves the commit-templated `additional-tags` entry declared by each
    PipelineRun, replacing `{{revision}}` with the pull-request head SHA. If a
-   PipelineRun omits `additional-tags`, the declared `output-image` is used only to
-   locate a digest; while the mutable tag still points at an older attested
-   revision, the verifier keeps polling without accepting those claims, so the
-   attestation and resolved digest remain the trust roots.
+   PipelineRun omits `additional-tags`, the `output-image` (with any revision
+   tag template expanded) is used only to locate a digest. While a mutable tag
+   points at an older attested revision, the verifier keeps polling without
+   accepting those claims.
 2. Waits for the `.att` manifest. If a trusted public key is configured, runs
-   Cosign and uses its verified DSSE output; otherwise the summary reports
-   `unverified registry payload`. Every consulted `output-image` repository must sit
-   under `TRUSTED_REGISTRY` (default `quay.io/opendatahub`), so a candidate
-   cannot redirect the attestation lookup at a registry it controls.
+   Cosign and uses its verified DSSE output; otherwise the verifier checks
+   every DSSE layer's digest before selecting the matching statement and the
+   summary reports `unverified registry payload`. Every consulted `output-image`
+   repository must sit under `TRUSTED_REGISTRY` (default `quay.io/opendatahub`),
+   so a candidate cannot redirect the attestation lookup at a registry it controls.
 3. Requires the resolved image digest to be an attestation subject and checks
    the attested commit SHA, source repository, PR number, target branch,
-   `git-url`, `revision`, `output-image`, Dockerfile, context, hermetic mode,
-   platforms and commit-addressed tag.
+   `git-url`, `revision`, expanded `output-image`, Dockerfile, context, hermetic
+   mode, platforms and commit-addressed tag.
 4. Writes `konflux-provenance.json` with the available image references, digests,
    `provenanceClaimsVerified`, and `verificationSource`, then uploads it as a
    30-day artifact. The summary job fails if this job fails.
@@ -160,6 +167,10 @@ gap:
 This catches a PipelineRun that builds `main` while the simulator validates a
 PR, including a change to only one of the two PipelineRuns. A missing or wrong
 attestation is a hard failure; the check does not trust tag naming by itself.
+Both roles share one 30-minute publish and retry budget, including time spent
+in registry and Cosign commands. Exhaustion reports the role and last retry
+error, if any. The 35-minute verification-step timeout is a fallback. Running
+the verifier with `--all` also checks trigger coverage before any registry call.
 
 The registry also carries a Konflux signature, and the workflow validates it
 whenever a key is configured. Export the key from the Konflux cluster
@@ -347,7 +358,6 @@ python3 test/scripts/test_pr_build_scope.py                     PASS
 python3 test/scripts/test_assert_openshift_manifests.py         PASS
 python3 test/scripts/test_validate_tekton_contracts.py          PASS
 python3 test/scripts/test_verify_konflux_provenance.py          PASS
-test/scripts/test_summarize_pr_build.sh                         PASS
 test/scripts/test_validate_build_cleanup.sh                     PASS
 
 scripts/validate-openshift.sh ... --render-only                 PASS
@@ -431,8 +441,6 @@ with `git diff` afterward; no injection remains.
 | Generator delegation | Removed `make generate` from `verify-codegen.yml` | `❌ ... missing a run step for 'make generate'` |
 | Module controller default | Changed `ENABLE_MLFLOW_OPERATOR_MODULE_CONTROLLER` to `true` | `❌ config/manager/manager.yaml: module controller must stay disabled by default` |
 | Offline Go build | Added an unavailable import to `cmd/main.go` | `cmd/main.go:60:2: cannot find module providing package example.com/simulator-unavailable/module: import lookup disabled by -mod=readonly` |
-| Rendered image identity | Passed `:latest` instead of the PR tag | `❌ rendered image mismatch: expected '...:odh-pr', got '...:latest'` |
-| Rendered image absence | Passed an empty actual or expected value | `❌ rendered image actual value is absent/empty` / `❌ rendered image expected value is empty` |
 | CRD runtime rejection | Applied a generated ServiceMonitor with `scheme: HTTPS` | `The ServiceMonitor "uppercase-scheme-fault" is invalid: spec.endpoints[0].scheme: Unsupported value: "HTTPS": supported values: "http", "https"` |
 | Kind integration | Built and deployed the uppercase-scheme operator | `error: timed out waiting for the condition on mlflowoperators/default-mlflowoperator`; operator log repeated `reconcile metrics ServiceMonitor ... Unsupported value: "HTTPS"` |
 | Skip scope | Classified a Dockerfile or `Dockerfile.dockerignore` change alongside documentation | Validation remains required; PR title and labels are not inputs to the decision |
@@ -486,6 +494,8 @@ OPERATOR_IMAGE="$SIM_TARGET_IMAGE" ./scripts/validate-build.sh operator
 The script refuses to run unless `kubectl config current-context` is exactly
 `kind-$KIND_CLUSTER_NAME`. It then gives `deploy.py` a private kubeconfig that
 contains only that context, because `deploy.py` does not accept a context flag.
+The temporary file is mode `0600`, retains the embedded client credentials
+needed to authenticate to Kind, and is removed on exit.
 It also holds a checkout-scoped lock from before the `params.env` snapshot
 through its restoration, so overlapping local runs cannot persist each other's
 rendered overlay values.
@@ -514,6 +524,9 @@ If Kind cannot run on a developer host, the exact architecture proof is the
   `rancher.io/local-path` StorageClass (or a static PV fallback when absent)
   and mocks only the ServiceMonitor and HTTPRoute schemas plus the MLflow
   service account/TLS inputs needed to reach the module conditions.
+- Kind and OpenShift exercise the permissions needed for the readiness checks
+  through live reconciliation. They do not separately assert rendered RBAC
+  identities such as the manager ServiceAccount and ClusterRoleBinding subjects.
 - DSC condition propagation, module-handler rollout, bundle/CSV contents and
   platform GC races remain operator-only. They are listed above rather than
   claimed by this workflow.

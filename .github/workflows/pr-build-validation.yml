@@ -165,7 +165,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          args=()
+          args=(--source-sha "$CHECKOUT_REF")
           if [ -n "$BASE_REF" ]; then
             args+=(--base-ref "$BASE_REF")
           fi
@@ -283,6 +283,8 @@ jobs:
 
       - name: Verify both published images against the checked-out SHA
         id: verify
+        # The verifier reports exhaustion of its shared 30-minute budget first.
+        timeout-minutes: 35
         env:
           EXPECTED_REF: ${{ env.CHECKOUT_REF }}
         run: |

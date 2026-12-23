@@ -36,6 +36,7 @@ PIPELINE_PATHS = frozenset(
 )
 SOURCE_URL_PARAM = "{{source_url}}"
 REVISION_PARAM = "{{revision}}"
+SOURCE_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 MLFLOW_IMAGE_VAR_PATTERN = re.compile(
     r"^\$\{\{\s*vars\.MLFLOW_IMAGE\s*\|\|\s*'"
     r"[^'\s@]+@sha256:[0-9a-f]{64}"
@@ -668,6 +669,11 @@ def resolve_targets(*, base_ref: str | None = None) -> dict[str, dict[str, Any]]
         else:
             image_repository = image_without_digest
 
+        if (
+            REVISION_PARAM in image_repository
+            or REVISION_PARAM in image[len(image_without_digest):]
+        ):
+            fail(f"{relative}: {REVISION_PARAM} is only supported in the output-image tag")
         assert_trusted_registry(relative, image_repository)
 
         targets[role] = {
@@ -696,12 +702,29 @@ def resolve_targets(*, base_ref: str | None = None) -> dict[str, dict[str, Any]]
     return {role: targets[role] for role in sorted(targets)}
 
 
+def expand_output_image(image: str, source_sha: str) -> str:
+    if REVISION_PARAM not in image:
+        return image
+    if not SOURCE_SHA_PATTERN.fullmatch(source_sha):
+        fail("expanding an output-image tag requires a full 40-character source SHA")
+    return image.replace(REVISION_PARAM, source_sha)
+
+
 def emit_target_env(role: str) -> None:
     target = resolve_targets().get(role)
     if target is None:
         fail(f"unknown target role {role!r}")
+    image = target["image"]
+    if REVISION_PARAM in image:
+        try:
+            source_sha = subprocess.check_output(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            fail("cannot resolve the checked-out SHA for the output-image tag")
+        image = expand_output_image(image, source_sha)
     values = {
-        "IMAGE": target["image"],
+        "IMAGE": image,
         "DOCKERFILE": target["dockerfile"],
         "CONTEXT": target["context"],
         "HERMETIC": target["hermetic"],
@@ -1220,9 +1243,7 @@ def assert_dockerignore_contract(targets: dict[str, dict[str, Any]]) -> None:
     for role in sorted(targets):
         target = targets[role]
         ignore_relative, lines = effective_dockerignore(target)
-        context_path = (ROOT / target["context"]).resolve()
         checked = local_copy_inputs(target["dockerfile"], target["context"])
-        checked.add(str((ROOT / target["dockerfile"]).resolve().relative_to(context_path)))
         checked.update(REQUIRED_DOCKERIGNORE_INPUTS[role])
 
         missing: list[str] = []
@@ -1636,11 +1657,18 @@ def main() -> None:
     )
     parser.add_argument("role", nargs="?")
     parser.add_argument("--base-ref")
+    parser.add_argument("--source-sha", help="expand output-image tags in targets JSON")
     parser.add_argument("--root", type=Path)
     args = parser.parse_args()
 
     if args.command == "targets":
-        print(json.dumps(resolve_targets(base_ref=args.base_ref), indent=2, sort_keys=True))
+        targets = resolve_targets(base_ref=args.base_ref)
+        if args.source_sha is not None:
+            if not SOURCE_SHA_PATTERN.fullmatch(args.source_sha):
+                parser.error("--source-sha must be a full 40-character source SHA")
+            for target in targets.values():
+                target["image"] = expand_output_image(target["image"], args.source_sha)
+        print(json.dumps(targets, indent=2, sort_keys=True))
     elif args.command == "target-env":
         if not args.role:
             fail("target-env requires a role (operator or tests)")

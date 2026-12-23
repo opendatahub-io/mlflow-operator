@@ -816,8 +816,9 @@ captures how this offline gate fits alongside Jenkins shift-left and the live
 runtime and upgrade workflows.
 
 Separately, [PR Build Validation](docs/pr-build-validation.md) checks the
-Konflux build inputs and the operator's MLflow handoff in Kind. It and the
-manual OpenShift evidence workflow run only in `opendatahub-io/mlflow-operator`.
+Konflux build inputs, published-image provenance, and the operator's MLflow
+handoff in Kind. It and the manual OpenShift evidence workflow run only in
+`opendatahub-io/mlflow-operator`.
 
 ## Troubleshooting
 
