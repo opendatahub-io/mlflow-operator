@@ -24,34 +24,44 @@ const mlflowOperatorReadyConditionType = "MLflowOperatorReady"
 // Operand namespace targeting stays deployment-scoped through startup config so
 // cache and RBAC scope continue to match the reconciler's live target namespace.
 // Readiness checks for the singleton MLflowOperator CR happen separately.
-func (r *MLflowReconciler) resolveOperatorConfig(ctx context.Context) (*config.OperatorConfig, error) {
+// The module CR is read once here and returned so that the readiness check
+// evaluates the same snapshot the configuration was built from.
+func (r *MLflowReconciler) resolveOperatorConfig(
+	ctx context.Context,
+) (*config.OperatorConfig, *modulev1alpha1.MLflowOperator, error) {
 	base := r.baseConfig
 	if base == nil {
 		base = config.GetConfig()
 	}
-	return r.resolveOperatorConfigFromBase(ctx, base)
+
+	var module *modulev1alpha1.MLflowOperator
+	if base.EnableMLflowOperatorModuleController {
+		var err error
+		module, err = r.getMLflowOperatorModule(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return r.resolveOperatorConfigFromBase(base, module), module, nil
 }
 
 func (r *MLflowReconciler) resolveOperatorConfigFromBase(
-	ctx context.Context,
 	baseConfig *config.OperatorConfig,
-) (*config.OperatorConfig, error) {
+	module *modulev1alpha1.MLflowOperator,
+) *config.OperatorConfig {
 	base := *baseConfig
 	if !base.EnableMLflowOperatorModuleController {
 		base.ApplicationsNamespace = r.Namespace
-		return &base, nil
+		return &base
 	}
 
 	if base.ApplicationsNamespace == "" {
 		base.ApplicationsNamespace = r.Namespace
 	}
 
-	module, err := r.getMLflowOperatorModule(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if module == nil {
-		return &base, nil
+		return &base
 	}
 
 	if module.Spec.GatewayName != "" {
@@ -65,22 +75,18 @@ func (r *MLflowReconciler) resolveOperatorConfigFromBase(
 		base.MLflowURLConfigured = true
 	}
 
-	return &base, nil
+	return &base
 }
 
 func (r *MLflowReconciler) ensureMLflowOperatorReady(
 	ctx context.Context,
 	mlflow *mlflowv1.MLflow,
 	cfg *config.OperatorConfig,
+	module *modulev1alpha1.MLflowOperator,
 ) (ctrl.Result, bool, error) {
 	if cfg == nil || !cfg.EnableMLflowOperatorModuleController {
 		apimeta.RemoveStatusCondition(&mlflow.Status.Conditions, mlflowOperatorReadyConditionType)
 		return ctrl.Result{}, false, nil
-	}
-
-	module, err := r.getMLflowOperatorModule(ctx)
-	if err != nil {
-		return ctrl.Result{}, true, err
 	}
 
 	ready, reason, message := moduleDependencyStatus(module)

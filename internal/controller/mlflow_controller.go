@@ -114,7 +114,7 @@ func (r *MLflowReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
-	cfg, err := r.resolveOperatorConfig(ctx)
+	cfg, module, err := r.resolveOperatorConfig(ctx)
 	if err != nil {
 		log.Error(err, "Failed to resolve operator configuration")
 		return ctrl.Result{}, err
@@ -125,7 +125,7 @@ func (r *MLflowReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 
-	if result, handled, err := r.ensureMLflowOperatorReady(ctx, mlflow, cfg); err != nil {
+	if result, handled, err := r.ensureMLflowOperatorReady(ctx, mlflow, cfg, module); err != nil {
 		log.Error(err, "MLflowOperator dependency check failed")
 		return ctrl.Result{}, err
 	} else if handled {
