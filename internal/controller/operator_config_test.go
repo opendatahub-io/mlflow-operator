@@ -8,7 +8,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	modulev1alpha1 "github.com/opendatahub-io/mlflow-operator/api/mlflowoperator/v1alpha1"
 	mlflowv1 "github.com/opendatahub-io/mlflow-operator/api/v1"
@@ -30,17 +33,14 @@ func TestResolveOperatorConfigFromBaseKeepsLegacyPathWhenToggleDisabled(t *testi
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(module).Build()
 	reconciler := &MLflowReconciler{Client: client, Scheme: scheme, Namespace: "legacy-ns"}
 
-	resolved, err := reconciler.resolveOperatorConfigFromBase(context.Background(), &config.OperatorConfig{
+	resolved := reconciler.resolveOperatorConfigFromBase(&config.OperatorConfig{
 		ApplicationsNamespace:                "redhat-ods-applications",
 		EnableMLflowOperatorModuleController: false,
 		GatewayName:                          "legacy-gateway",
 		MLflowURL:                            "https://legacy.example.com",
 		MLflowURLConfigured:                  true,
 		SectionTitle:                         "Legacy",
-	})
-	if err != nil {
-		t.Fatalf("resolve config: %v", err)
-	}
+	}, module)
 
 	if resolved.ApplicationsNamespace != "legacy-ns" {
 		t.Fatalf("expected legacy path to ignore ApplicationsNamespace override, got %q", resolved.ApplicationsNamespace)
@@ -71,17 +71,14 @@ func TestResolveOperatorConfigFromBaseOverlaysModuleSpecWhenToggleEnabled(t *tes
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(module).Build()
 	reconciler := &MLflowReconciler{Client: client, Scheme: scheme, Namespace: "legacy-ns"}
 
-	resolved, err := reconciler.resolveOperatorConfigFromBase(context.Background(), &config.OperatorConfig{
+	resolved := reconciler.resolveOperatorConfigFromBase(&config.OperatorConfig{
 		ApplicationsNamespace:                "redhat-ods-applications",
 		EnableMLflowOperatorModuleController: true,
 		GatewayName:                          "legacy-gateway",
 		MLflowURL:                            "https://legacy.example.com",
 		MLflowURLConfigured:                  true,
 		SectionTitle:                         "Legacy",
-	})
-	if err != nil {
-		t.Fatalf("resolve config: %v", err)
-	}
+	}, module)
 
 	if resolved.ApplicationsNamespace != "redhat-ods-applications" {
 		t.Fatalf("expected module-controller path to honor ApplicationsNamespace override, got %q", resolved.ApplicationsNamespace)
@@ -136,7 +133,7 @@ func TestEnsureMLflowOperatorReadyBlocksWhenModuleMissing(t *testing.T) {
 	reconciler := &MLflowReconciler{Client: client, Scheme: scheme, Namespace: "opendatahub"}
 	result, handled, err := reconciler.ensureMLflowOperatorReady(context.Background(), mlflow, &config.OperatorConfig{
 		EnableMLflowOperatorModuleController: true,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ensure module ready: %v", err)
 	}
@@ -200,7 +197,7 @@ func TestEnsureMLflowOperatorReadyPassesWhenModuleReady(t *testing.T) {
 	reconciler := &MLflowReconciler{Client: client, Scheme: scheme, Namespace: "opendatahub"}
 	result, handled, err := reconciler.ensureMLflowOperatorReady(context.Background(), mlflow, &config.OperatorConfig{
 		EnableMLflowOperatorModuleController: true,
-	})
+	}, module)
 	if err != nil {
 		t.Fatalf("ensure module ready: %v", err)
 	}
@@ -266,7 +263,7 @@ func TestEnsureMLflowOperatorReadyPreservesAvailabilityWhenModuleDeletionBlocked
 	reconciler := &MLflowReconciler{Client: client, Scheme: scheme, Namespace: "opendatahub"}
 	result, handled, err := reconciler.ensureMLflowOperatorReady(context.Background(), mlflow, &config.OperatorConfig{
 		EnableMLflowOperatorModuleController: true,
-	})
+	}, module)
 	if err != nil {
 		t.Fatalf("ensure module ready: %v", err)
 	}
@@ -297,5 +294,58 @@ func TestEnsureMLflowOperatorReadyPreservesAvailabilityWhenModuleDeletionBlocked
 	progressing := apimeta.FindStatusCondition(updated.Status.Conditions, "Progressing")
 	if progressing == nil || progressing.Status != metav1.ConditionFalse || progressing.Reason != "Ready" {
 		t.Fatalf("expected Progressing condition to remain unchanged, got %#v", progressing)
+	}
+}
+
+func TestReconcileReadsMLflowOperatorModuleOnce(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := modulev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add MLflowOperator scheme: %v", err)
+	}
+	if err := mlflowv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add MLflow scheme: %v", err)
+	}
+
+	// A module without a Ready condition makes Reconcile stop after the readiness check.
+	module := &modulev1alpha1.MLflowOperator{}
+	module.Name = modulev1alpha1.MLflowOperatorInstanceName
+
+	mlflow := &mlflowv1.MLflow{}
+	mlflow.Name = "mlflow"
+
+	moduleReads := 0
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&mlflowv1.MLflow{}).
+		WithObjects(module, mlflow).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(
+				ctx context.Context,
+				c ctrlclient.WithWatch,
+				key ctrlclient.ObjectKey,
+				obj ctrlclient.Object,
+				opts ...ctrlclient.GetOption,
+			) error {
+				if _, ok := obj.(*modulev1alpha1.MLflowOperator); ok {
+					moduleReads++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	reconciler := &MLflowReconciler{
+		Client:     client,
+		Scheme:     scheme,
+		Namespace:  "opendatahub",
+		baseConfig: &config.OperatorConfig{EnableMLflowOperatorModuleController: true},
+	}
+
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: mlflow.Name}}
+	if _, err := reconciler.Reconcile(context.Background(), request); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if moduleReads != 1 {
+		t.Fatalf("expected one MLflowOperator read per reconcile, got %d", moduleReads)
 	}
 }
